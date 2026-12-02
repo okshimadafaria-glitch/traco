@@ -1,0 +1,16 @@
+[package]
+name = "traco-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "traco-desktop"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+rfd = "0.15"
+tiny-skia = "0.11"
+traco-core = { path = "../traco-core" }
+traco-render = { path = "../traco-render" }

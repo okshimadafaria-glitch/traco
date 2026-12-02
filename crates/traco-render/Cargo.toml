@@ -1,0 +1,12 @@
+[package]
+name = "traco-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hayro = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+lru = "0.12"
+pdf-writer = "0.12"
+tiny-skia = "0.11"
+traco-core = { path = "../traco-core" }
