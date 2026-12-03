@@ -1,4 +1,6 @@
-use eframe::egui::{self, Color32, Stroke, Visuals};
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
 use traco_core::settings::ThemeMode;
 
 #[allow(dead_code)]
@@ -113,6 +115,56 @@ pub fn resolve_dark(mode: ThemeMode, ctx: &egui::Context) -> bool {
     }
 }
 
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    fonts.font_data.insert(
+        "satoshi_regular".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/Satoshi-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "satoshi_medium".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/Satoshi-Medium.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "satoshi_bold".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/Satoshi-Bold.ttf"
+        ))),
+    );
+
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "satoshi_regular".to_owned());
+
+    fonts.families.insert(
+        FontFamily::Name("medium".into()),
+        vec!["satoshi_medium".to_owned(), "satoshi_regular".to_owned()],
+    );
+    fonts.families.insert(
+        FontFamily::Name("bold".into()),
+        vec!["satoshi_bold".to_owned(), "satoshi_medium".to_owned()],
+    );
+
+    ctx.set_fonts(fonts);
+}
+
+#[inline]
+pub fn font_medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+#[inline]
+pub fn font_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
 pub fn apply_egui_theme(ctx: &egui::Context, pal: &Palette) {
     let mut visuals = if pal.dark {
         Visuals::dark()
@@ -122,17 +174,53 @@ pub fn apply_egui_theme(ctx: &egui::Context, pal: &Palette) {
     visuals.panel_fill = pal.background;
     visuals.window_fill = pal.surface;
     visuals.window_stroke = Stroke::new(1.0_f32, pal.outline);
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.extreme_bg_color = pal.surface;
+    visuals.faint_bg_color = pal.surface_variant;
+
     visuals.widgets.noninteractive.bg_fill = pal.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.outline_variant);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.on_surface);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
     visuals.widgets.inactive.bg_fill = pal.surface_variant;
+    visuals.widgets.inactive.weak_bg_fill = pal.surface;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.outline_variant);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.on_surface);
-    visuals.widgets.hovered.bg_fill = pal.primary_container;
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.on_primary_container);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.hovered.bg_fill = pal.surface_variant;
+    visuals.widgets.hovered.weak_bg_fill = pal.surface_variant;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.outline);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.on_surface);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.expansion = 0.0;
+
     visuals.widgets.active.bg_fill = pal.primary;
+    visuals.widgets.active.weak_bg_fill = pal.primary;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.primary);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.on_primary);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.expansion = 0.0;
+
+    visuals.widgets.open.bg_fill = pal.surface_variant;
+    visuals.widgets.open.weak_bg_fill = pal.surface_variant;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.outline);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, pal.on_surface);
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+
     visuals.selection.bg_fill = pal.primary;
     visuals.selection.stroke = Stroke::new(1.0_f32, pal.on_primary);
+    visuals.slider_trailing_fill = true;
+
     ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.button_padding = egui::vec2(10.0, 5.5);
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(16);
+    ctx.set_style(style);
 }
 
 #[inline]

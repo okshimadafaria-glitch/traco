@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
-use crate::model::{PageImage, PenType, Stroke, StrokeStyle};
+use crate::model::{PageImage, PageText, PenType, Stroke, StrokeStyle};
 use crate::page_model::Edit;
 
 /// Conteúdo completo de uma página carregada do disco.
@@ -13,16 +13,26 @@ use crate::page_model::Edit;
 pub struct PageContent {
     pub strokes: Vec<Stroke>,
     pub images: Vec<PageImage>,
+    pub texts: Vec<PageText>,
 }
 
-/// Codec binário compatível byte-a-byte com o Android Traço ("TRCP" v1..v3, Big-Endian).
+/// Codec binário compatível com o Android Traço ("TRCP" v1..v4, Big-Endian).
 pub struct PageCodec;
 
 impl PageCodec {
     pub const MAGIC: i32 = 0x5452_4350; // "TRCP"
-    pub const VERSION: i32 = 3;
+    pub const VERSION: i32 = 4;
 
-    pub fn write<W: Write>(mut w: W, strokes: &[Stroke], images: &[PageImage]) -> io::Result<()> {
+    pub fn write<W: Write>(w: W, strokes: &[Stroke], images: &[PageImage]) -> io::Result<()> {
+        Self::write_all(w, strokes, images, &[])
+    }
+
+    pub fn write_all<W: Write>(
+        mut w: W,
+        strokes: &[Stroke],
+        images: &[PageImage],
+        texts: &[PageText],
+    ) -> io::Result<()> {
         write_i32(&mut w, Self::MAGIC)?;
         write_i32(&mut w, Self::VERSION)?;
         write_i32(&mut w, strokes.len() as i32)?;
@@ -32,6 +42,10 @@ impl PageCodec {
         write_i32(&mut w, images.len() as i32)?;
         for img in images {
             Self::write_image(&mut w, img)?;
+        }
+        write_i32(&mut w, texts.len() as i32)?;
+        for txt in texts {
+            Self::write_text(&mut w, txt)?;
         }
         w.flush()
     }
@@ -78,7 +92,26 @@ impl PageCodec {
             }
         }
 
-        Ok(PageContent { strokes, images })
+        let mut texts = Vec::new();
+        if version >= 4 {
+            match read_i32(&mut r) {
+                Ok(txt_count) => {
+                    let safe_count = txt_count.clamp(0, 10_000) as usize;
+                    texts.reserve(safe_count);
+                    for _ in 0..safe_count {
+                        texts.push(Self::read_text(&mut r)?);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(PageContent {
+            strokes,
+            images,
+            texts,
+        })
     }
 
     pub fn write_stroke<W: Write>(w: &mut W, s: &Stroke) -> io::Result<()> {
@@ -190,6 +223,42 @@ impl PageCodec {
             created_at,
         })
     }
+
+    pub fn write_text<W: Write>(w: &mut W, txt: &PageText) -> io::Result<()> {
+        write_i64(w, txt.id)?;
+        write_i64(w, txt.z)?;
+        write_i64(w, txt.created_at)?;
+        write_java_utf(w, &txt.text)?;
+        write_f32(w, txt.x)?;
+        write_f32(w, txt.y)?;
+        write_f32(w, txt.width)?;
+        write_f32(w, txt.font_size)?;
+        write_i32(w, txt.color as i32)?;
+        Ok(())
+    }
+
+    pub fn read_text<R: Read>(r: &mut R) -> io::Result<PageText> {
+        let id = read_i64(r)?;
+        let z = read_i64(r)?;
+        let created_at = read_i64(r)?;
+        let text = read_java_utf(r)?;
+        let x = read_f32(r)?;
+        let y = read_f32(r)?;
+        let width = read_f32(r)?;
+        let font_size = read_f32(r)?;
+        let color = read_i32(r)? as u32;
+        Ok(PageText {
+            id,
+            z,
+            text,
+            x,
+            y,
+            width,
+            font_size,
+            color,
+            created_at,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +267,8 @@ pub struct JournalRecord {
     pub added_strokes: Vec<Stroke>,
     pub removed_image_ids: Vec<i64>,
     pub added_images: Vec<PageImage>,
+    pub removed_text_ids: Vec<i64>,
+    pub added_texts: Vec<PageText>,
 }
 
 /// Journal append-only com CRC32 compatível com `core/store/PageStore.kt`.
@@ -231,6 +302,14 @@ impl Journal {
         write_i32(&mut payload, edit.added_images.len() as i32)?;
         for img in &edit.added_images {
             PageCodec::write_image(&mut payload, img)?;
+        }
+        write_i32(&mut payload, edit.removed_texts.len() as i32)?;
+        for txt in &edit.removed_texts {
+            write_i64(&mut payload, txt.id)?;
+        }
+        write_i32(&mut payload, edit.added_texts.len() as i32)?;
+        for txt in &edit.added_texts {
+            PageCodec::write_text(&mut payload, txt)?;
         }
 
         let crc = crc32fast::hash(&payload);
@@ -337,11 +416,32 @@ impl Journal {
                 }
             }
 
+            let mut removed_text_ids = Vec::new();
+            let mut added_texts = Vec::new();
+            if (cur.position() as usize) < payload.len() {
+                if let Ok(rem_t_count) = read_i32(&mut cur) {
+                    for _ in 0..rem_t_count.max(0) {
+                        if let Ok(id) = read_i64(&mut cur) {
+                            removed_text_ids.push(id);
+                        }
+                    }
+                }
+                if let Ok(add_t_count) = read_i32(&mut cur) {
+                    for _ in 0..add_t_count.max(0) {
+                        if let Ok(txt) = PageCodec::read_text(&mut cur) {
+                            added_texts.push(txt);
+                        }
+                    }
+                }
+            }
+
             out.push(JournalRecord {
                 removed_stroke_ids,
                 added_strokes,
                 removed_image_ids,
                 added_images,
+                removed_text_ids,
+                added_texts,
             });
         }
         Ok(out)
@@ -411,6 +511,7 @@ impl PageStore {
     pub fn load_content(&self) -> io::Result<PageContent> {
         let mut stroke_map: HashMap<i64, Stroke> = HashMap::new();
         let mut image_map: HashMap<i64, PageImage> = HashMap::new();
+        let mut text_map: HashMap<i64, PageText> = HashMap::new();
 
         if self.ink_path.exists() {
             if let Ok(file) = File::open(&self.ink_path) {
@@ -421,6 +522,9 @@ impl PageStore {
                     }
                     for img in content.images {
                         image_map.insert(img.id, img);
+                    }
+                    for txt in content.texts {
+                        text_map.insert(txt.id, txt);
                     }
                 }
             }
@@ -440,6 +544,12 @@ impl PageStore {
                 for img in rec.added_images {
                     image_map.insert(img.id, img);
                 }
+                for id in rec.removed_text_ids {
+                    text_map.remove(&id);
+                }
+                for txt in rec.added_texts {
+                    text_map.insert(txt.id, txt);
+                }
             }
         }
 
@@ -447,7 +557,13 @@ impl PageStore {
         strokes.sort_by_key(|s| (s.z, s.id));
         let mut images: Vec<PageImage> = image_map.into_values().collect();
         images.sort_by_key(|i| (i.z, i.id));
-        Ok(PageContent { strokes, images })
+        let mut texts: Vec<PageText> = text_map.into_values().collect();
+        texts.sort_by_key(|t| (t.z, t.id));
+        Ok(PageContent {
+            strokes,
+            images,
+            texts,
+        })
     }
 
     pub fn record(&self, edit: Edit) {
@@ -463,11 +579,20 @@ impl PageStore {
     }
 
     pub fn save_snapshot(&self, strokes: Vec<Stroke>, images: Vec<PageImage>) {
+        self.save_snapshot_with_texts(strokes, images, Vec::new());
+    }
+
+    pub fn save_snapshot_with_texts(
+        &self,
+        strokes: Vec<Stroke>,
+        images: Vec<PageImage>,
+        texts: Vec<PageText>,
+    ) {
         let ink = self.ink_path.clone();
         let tmp = self.tmp_path.clone();
         let jpath = self.journal_path.clone();
         self.io.submit(move || {
-            let _ = Self::write_snapshot_sync(&ink, &tmp, &jpath, &strokes, &images);
+            let _ = Self::write_snapshot_sync(&ink, &tmp, &jpath, &strokes, &images, &texts);
         });
     }
 
@@ -478,6 +603,7 @@ impl PageStore {
             &self.journal_path,
             strokes,
             images,
+            &[],
         )
     }
 
@@ -487,6 +613,7 @@ impl PageStore {
         journal_path: &Path,
         strokes: &[Stroke],
         images: &[PageImage],
+        texts: &[PageText],
     ) -> io::Result<()> {
         if let Some(parent) = ink_path.parent() {
             fs::create_dir_all(parent)?;
@@ -494,7 +621,7 @@ impl PageStore {
         {
             let file = File::create(tmp_path)?;
             let mut writer = BufWriter::with_capacity(64 * 1024, file);
-            PageCodec::write(&mut writer, strokes, images)?;
+            PageCodec::write_all(&mut writer, strokes, images, texts)?;
             let inner = writer.into_inner().map_err(|e| e.into_error())?;
             inner.sync_all()?;
         }

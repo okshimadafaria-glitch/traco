@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use traco_core::diag::InputStats;
+use traco_core::diag::{AppLogger, InputStats};
 use traco_core::library::LibraryRepository;
 use traco_core::settings::AppSettings;
 use traco_core::store::IoExecutor;
@@ -20,15 +20,17 @@ use crate::canvas::CanvasController;
 use crate::components::play_timer_beep;
 use crate::editor_ui::{show_editor_screen, EditorAction, EditorUiState};
 use crate::library_ui::{show_library_screen, LibraryAction, LibraryUiState};
-use crate::settings_ui::show_settings_dialog;
-use crate::theme::{apply_egui_theme, resolve_dark, Palette};
+use crate::settings_ui::{show_settings_dialog, SettingsUiState};
+use crate::theme::{apply_egui_theme, install_fonts, resolve_dark, Palette};
 
 struct TracoApp {
     repo: LibraryRepository,
     settings: AppSettings,
+    logger: Arc<AppLogger>,
     canvas: CanvasController,
     library_ui: LibraryUiState,
     editor_ui: EditorUiState,
+    settings_ui: SettingsUiState,
     open_notebook_id: Option<String>,
     show_settings: bool,
     boot_instant: Instant,
@@ -38,13 +40,25 @@ struct TracoApp {
 impl TracoApp {
     fn new() -> Self {
         let io = IoExecutor::new("traco-io");
+        let settings = AppSettings::load_default();
+        let logger = Arc::new(AppLogger::new(settings.resolved_logs_cache_dir()));
+        logger.log(
+            "INFO",
+            &format!(
+                "Traço iniciado (logs/cache: {})",
+                logger.base_dir().display()
+            ),
+        );
         let stats = Arc::new(InputStats::new());
+        stats.attach_logger(logger.clone());
         Self {
             repo: LibraryRepository::open_default(),
-            settings: AppSettings::load_default(),
+            settings,
+            logger,
             canvas: CanvasController::new(io, stats),
             library_ui: LibraryUiState::default(),
             editor_ui: EditorUiState::default(),
+            settings_ui: SettingsUiState::default(),
             open_notebook_id: None,
             show_settings: false,
             boot_instant: Instant::now(),
@@ -57,6 +71,10 @@ impl TracoApp {
             let dir = self.repo.dir_of(&nb.id);
             let pdf = self.repo.pdf_of(&nb);
             let page = scroll_page.unwrap_or(nb.last_page);
+            self.logger.log(
+                "INFO",
+                &format!("Caderno aberto: {} ({})", nb.title, nb.id),
+            );
             self.canvas.open_notebook(&nb, dir, pdf, page, ctx);
             self.open_notebook_id = Some(id);
             self.editor_ui.popover = editor_ui::ActivePopover::None;
@@ -127,7 +145,15 @@ impl eframe::App for TracoApp {
             }
         }
 
-        show_settings_dialog(ctx, &mut self.show_settings, &mut self.settings, &pal, now_ms);
+        show_settings_dialog(
+            ctx,
+            &mut self.show_settings,
+            &mut self.settings,
+            &mut self.settings_ui,
+            &self.logger,
+            &pal,
+            now_ms,
+        );
     }
 
     fn on_exit(&mut self) {
@@ -137,6 +163,7 @@ impl eframe::App for TracoApp {
         self.canvas.save_now();
         self.canvas.io.flush();
         let _ = self.settings.save();
+        self.logger.log("INFO", "Traço encerrado");
     }
 }
 
@@ -154,6 +181,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Traço",
         options,
-        Box::new(|_cc| Ok(Box::new(TracoApp::new()))),
+        Box::new(|cc| {
+            install_fonts(&cc.egui_ctx);
+            Ok(Box::new(TracoApp::new()))
+        }),
     )
 }

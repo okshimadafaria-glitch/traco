@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::doc::{DocumentLayout, PageSpec};
-use crate::model::{PageImage, RectBox, Stroke};
+use crate::model::{PageImage, PageText, RectBox, Stroke};
 use crate::page_model::{Edit, PageModel};
 use crate::store::PageStore;
 
@@ -20,6 +20,7 @@ pub struct DocPage {
     pub model: PageModel,
     pub snapshot: Vec<Stroke>,
     pub images: Vec<PageImage>,
+    pub texts: Vec<PageText>,
     pub loaded: bool,
     pub store: Option<PageStore>,
     pub dirty: bool,
@@ -34,6 +35,7 @@ impl DocPage {
             model: PageModel::new(),
             snapshot: Vec::new(),
             images: Vec::new(),
+            texts: Vec::new(),
             loaded: false,
             store: None,
             dirty: false,
@@ -43,6 +45,7 @@ impl DocPage {
     pub fn publish(&mut self) {
         self.snapshot = self.model.all();
         self.images = self.model.all_images();
+        self.texts = self.model.all_texts();
     }
 }
 

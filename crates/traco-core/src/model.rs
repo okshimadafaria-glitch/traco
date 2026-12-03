@@ -540,3 +540,50 @@ impl StrokeWidth {
         });
     }
 }
+
+/// Bloco de texto vetorial posicionado em uma página (persistido em `.ink` v4 e `.journal`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageText {
+    pub id: i64,
+    pub z: i64,
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub font_size: f32,
+    pub color: u32,
+    pub created_at: i64,
+}
+
+impl PageText {
+    pub fn bounds(&self) -> RectBox {
+        let line_h = (self.font_size * 1.32).max(16.0);
+        let lines = self.text.split('\n').count().max(1);
+        let max_chars = self
+            .text
+            .split('\n')
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let est_w = (max_chars as f32 * self.font_size * 0.58 + 20.0).max(80.0);
+        let w = if self.width > 1.0 {
+            self.width.max(est_w.min(self.width))
+        } else {
+            est_w
+        };
+        let h = (lines as f32 * line_h + 10.0).max(line_h + 8.0);
+        RectBox::new(self.x, self.y, self.x + w, self.y + h)
+    }
+
+    pub fn contains_point(&self, px: f32, py: f32, margin: f32) -> bool {
+        self.bounds().inflate(margin).contains(px, py)
+    }
+
+    pub fn translate(&self, dx: f32, dy: f32) -> Self {
+        let mut copy = self.clone();
+        copy.x += dx;
+        copy.y += dy;
+        copy
+    }
+}

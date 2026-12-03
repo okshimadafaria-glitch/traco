@@ -1,12 +1,14 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::sync::Arc;
 
+use traco_core::diag::{AppLogger, InputStats};
 use traco_core::doc::{DocumentLayout, PageSize, PageSpec, PaperType};
 use traco_core::doc_state::{DocHistory, InvalidationLog, PageEdit};
 use traco_core::eraser::{EraseSession, Eraser, EraserMode};
 use traco_core::geometry::{CurveSampler, Geo, SampleBuffer};
-use traco_core::library::{LibraryRepository, COVER_COLORS};
-use traco_core::model::{PageImage, PenType, RectBox, Stroke, StrokeStyle};
+use traco_core::library::{default_app_logs_cache_dir, LibraryRepository, COVER_COLORS};
+use traco_core::model::{PageImage, PageText, PenType, RectBox, Stroke, StrokeStyle};
 use traco_core::page_model::{Edit, History, PageModel};
 use traco_core::settings::{AppSettings, ClassroomTimer};
 use traco_core::shapes::{ShapeFactory, ShapeKind, ShapeRecognizer};
@@ -293,6 +295,9 @@ fn library_settings_and_timer() {
     );
     assert_eq!(nb.pages.len(), 3);
     assert_eq!(repo.folders, vec!["Matemática"]);
+    repo.rename_folder("Matemática", "Cálculo");
+    assert_eq!(repo.folders, vec!["Cálculo"]);
+    assert_eq!(repo.get(&nb.id).unwrap().folder, "Cálculo");
     let dup = repo.duplicate(&nb.id).unwrap();
     assert!(dup.title.contains("(cópia)"));
     repo.trash(&dup.id);
@@ -315,4 +320,122 @@ fn library_settings_and_timer() {
     assert!(timer.tick(61_000));
     assert!(timer.is_finished());
     assert_eq!(timer.finish_count, 1);
+}
+
+#[test]
+fn custom_logs_cache_dir_settings_and_logger() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let custom_a = dir.path().join("storage_a");
+    let custom_b = dir.path().join("storage_b");
+
+    let mut s = AppSettings::load_from(settings_path.clone());
+    assert!(!s.has_custom_logs_cache_dir());
+    assert_eq!(s.resolved_logs_cache_dir(), default_app_logs_cache_dir());
+
+    s.set_logs_cache_dir(Some(custom_a.clone()));
+    assert!(s.has_custom_logs_cache_dir());
+    assert_eq!(s.resolved_logs_cache_dir(), custom_a);
+    assert_eq!(s.logs_dir(), custom_a.join("logs"));
+    assert_eq!(s.cache_dir(), custom_a.join("cache"));
+    s.save().unwrap();
+
+    let mut reloaded = AppSettings::load_from(settings_path);
+    assert!(reloaded.has_custom_logs_cache_dir());
+    assert_eq!(reloaded.resolved_logs_cache_dir(), custom_a);
+
+    let logger = Arc::new(AppLogger::new(reloaded.resolved_logs_cache_dir()));
+    assert!(custom_a.join("logs").is_dir());
+    assert!(custom_a.join("cache").is_dir());
+
+    let stats = InputStats::new();
+    stats.attach_logger(logger.clone());
+    stats.report_error("pdf", "falha simulada");
+
+    let log_a = fs::read_to_string(logger.log_file_path()).unwrap();
+    assert!(log_a.contains("[ERROR] pdf: falha simulada"));
+
+    fs::write(logger.cache_dir().join("tile_0.bin"), b"1234").unwrap();
+    assert_eq!(logger.clear_cache().unwrap(), 1);
+    assert!(!logger.cache_dir().join("tile_0.bin").exists());
+
+    logger.set_base_dir(custom_b.clone()).unwrap();
+    assert_eq!(logger.base_dir(), custom_b);
+    assert!(custom_b.join("logs").is_dir());
+    assert!(custom_b.join("cache").is_dir());
+    let log_b = fs::read_to_string(logger.log_file_path()).unwrap();
+    assert!(log_b.contains("Pasta de logs e cache alterada"));
+
+    reloaded.set_logs_cache_dir(None);
+    assert!(!reloaded.has_custom_logs_cache_dir());
+    assert_eq!(reloaded.resolved_logs_cache_dir(), default_app_logs_cache_dir());
+}
+
+#[test]
+fn page_text_codec_journal_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = IoExecutor::new("test-text-io");
+    let store = PageStore::new(dir.path(), "page_txt", io.clone());
+    let txt = PageText {
+        id: 1,
+        z: 1,
+        text: "Anotação de teste\nLinha 2".to_string(),
+        x: 120.0,
+        y: 240.0,
+        width: 480.0,
+        font_size: 34.0,
+        color: 0xFF1F2329,
+        created_at: 42_000,
+    };
+    let mut page = PageModel::new();
+    let mut hist = History::default();
+    let edit = Edit::with_texts(vec![], vec![txt.clone()]);
+    page.apply(&edit);
+    hist.push(edit.clone());
+    assert_eq!(page.text_count(), 1);
+    assert!(page.top_text_at(150.0, 260.0, 10.0).is_some());
+
+    store.record(edit);
+    io.flush();
+    let loaded = store.load_content().unwrap();
+    assert_eq!(loaded.texts.len(), 1);
+    assert_eq!(loaded.texts[0].text, "Anotação de teste\nLinha 2");
+
+    store.save_snapshot_with_texts(vec![], vec![], vec![txt.clone()]);
+    io.flush();
+    let loaded2 = store.load_content().unwrap();
+    assert_eq!(loaded2.texts, vec![txt]);
+
+    let inv = hist.undo().unwrap();
+    page.apply(&inv);
+    assert_eq!(page.text_count(), 0);
+}
+
+#[test]
+fn stabilization_smooths_jittery_stroke() {
+    let style = StrokeStyle::new(PenType::Fountain, 0xFF1E3A8A, 6.0);
+    let mut raw = StrokeBuilder::new(style, 0.0, 1000, 1.0);
+    let mut smooth = StrokeBuilder::new(style, 1.0, 1000, 1.0);
+    for i in 0..40 {
+        let x = i as f32 * 8.0;
+        let jitter = if i % 2 == 0 { 6.0 } else { -6.0 };
+        let y = 100.0 + jitter;
+        raw.add(x, y, 0.6, 1000 + i * 8);
+        smooth.add(x, y, 0.6, 1000 + i * 8);
+    }
+    let s_raw = raw.finish(1, 1).unwrap();
+    let s_smooth = smooth.finish(2, 2).unwrap();
+    let dev = |s: &Stroke| -> f32 {
+        s.ys[2..s.len() - 2]
+            .iter()
+            .map(|y| (y - 100.0).abs())
+            .sum::<f32>()
+            / (s.len() - 4).max(1) as f32
+    };
+    assert!(
+        dev(&s_smooth) < dev(&s_raw) * 0.4,
+        "expected strong stabilization: smooth={} vs raw={}",
+        dev(&s_smooth),
+        dev(&s_raw)
+    );
 }

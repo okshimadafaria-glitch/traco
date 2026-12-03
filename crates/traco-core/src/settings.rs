@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::eraser::EraserMode;
-use crate::library::default_app_data_dir;
+use crate::library::{default_app_data_dir, default_app_logs_cache_dir};
 use crate::model::PenType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,6 +78,21 @@ impl ThemeMode {
 pub enum ToolbarPosition {
     Top = 0,
     Bottom = 1,
+    Left = 2,
+    Right = 3,
+}
+
+impl ToolbarPosition {
+    pub const ALL: &'static [Self] = &[Self::Top, Self::Bottom, Self::Left, Self::Right];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Topo",
+            Self::Bottom => "Inferior",
+            Self::Left => "Esquerda",
+            Self::Right => "Direita",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -337,6 +352,7 @@ pub struct AppSettings {
     pub pens: HashMap<i32, PenCalibration>,
     pub favorite_colors: Vec<u32>,
     pub recent_colors: Vec<u32>,
+    pub logs_cache_dir: Option<String>,
     #[serde(skip)]
     pub timer: ClassroomTimer,
     #[serde(skip)]
@@ -373,6 +389,7 @@ impl Default for AppSettings {
                 "eraser".into(),
                 "lasso".into(),
                 "shapes".into(),
+                "text".into(),
                 "image".into(),
                 "laser".into(),
             ],
@@ -388,6 +405,7 @@ impl Default for AppSettings {
             pens,
             favorite_colors: DEFAULT_FAVORITE_COLORS.to_vec(),
             recent_colors: Vec::new(),
+            logs_cache_dir: None,
             timer: ClassroomTimer::default(),
             path: None,
         }
@@ -416,6 +434,13 @@ impl AppSettings {
         }
         s.favorite_colors.truncate(8);
         s.recent_colors.truncate(8);
+        if !s.bar_tools.iter().any(|t| t == "text") {
+            if let Some(pos) = s.bar_tools.iter().position(|t| t == "image") {
+                s.bar_tools.insert(pos, "text".into());
+            } else {
+                s.bar_tools.push("text".into());
+            }
+        }
         s.path = Some(path);
         s
     }
@@ -433,7 +458,6 @@ impl AppSettings {
         {
             let mut file = fs::File::create(&tmp)?;
             io::Write::write_all(&mut file, json.as_bytes())?;
-            file.sync_all()?;
         }
         if fs::rename(&tmp, path).is_err() {
             let _ = fs::remove_file(path);
@@ -499,5 +523,47 @@ impl AppSettings {
         self.recent_colors.retain(|&c| c != opaque);
         self.recent_colors.insert(0, opaque);
         self.recent_colors.truncate(8);
+    }
+
+    pub fn has_custom_logs_cache_dir(&self) -> bool {
+        self.logs_cache_dir
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn resolved_logs_cache_dir(&self) -> PathBuf {
+        if let Some(custom) = self.logs_cache_dir.as_deref() {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        default_app_logs_cache_dir()
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.resolved_logs_cache_dir().join("logs")
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.resolved_logs_cache_dir().join("cache")
+    }
+
+    pub fn set_logs_cache_dir(&mut self, dir: Option<PathBuf>) {
+        match dir {
+            Some(path) => {
+                let raw = path.to_string_lossy();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || path == default_app_logs_cache_dir() {
+                    self.logs_cache_dir = None;
+                } else {
+                    self.logs_cache_dir = Some(trimmed.to_string());
+                }
+            }
+            None => {
+                self.logs_cache_dir = None;
+            }
+        }
     }
 }

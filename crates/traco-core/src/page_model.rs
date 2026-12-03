@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::model::{PageImage, RectBox, Stroke};
+use crate::model::{PageImage, PageText, RectBox, Stroke};
 
 /// Grade espacial uniforme (célula padrão = 256.0), espelhando `SpatialGrid`.
 #[derive(Debug, Clone)]
@@ -94,6 +94,8 @@ pub struct Edit {
     pub added: Vec<Stroke>,
     pub removed_images: Vec<PageImage>,
     pub added_images: Vec<PageImage>,
+    pub removed_texts: Vec<PageText>,
+    pub added_texts: Vec<PageText>,
 }
 
 impl Edit {
@@ -103,6 +105,8 @@ impl Edit {
             added,
             removed_images: Vec::new(),
             added_images: Vec::new(),
+            removed_texts: Vec::new(),
+            added_texts: Vec::new(),
         }
     }
 
@@ -117,6 +121,37 @@ impl Edit {
             added,
             removed_images,
             added_images,
+            removed_texts: Vec::new(),
+            added_texts: Vec::new(),
+        }
+    }
+
+    pub fn with_texts(removed_texts: Vec<PageText>, added_texts: Vec<PageText>) -> Self {
+        Self {
+            removed: Vec::new(),
+            added: Vec::new(),
+            removed_images: Vec::new(),
+            added_images: Vec::new(),
+            removed_texts,
+            added_texts,
+        }
+    }
+
+    pub fn with_all(
+        removed: Vec<Stroke>,
+        added: Vec<Stroke>,
+        removed_images: Vec<PageImage>,
+        added_images: Vec<PageImage>,
+        removed_texts: Vec<PageText>,
+        added_texts: Vec<PageText>,
+    ) -> Self {
+        Self {
+            removed,
+            added,
+            removed_images,
+            added_images,
+            removed_texts,
+            added_texts,
         }
     }
 
@@ -125,6 +160,8 @@ impl Edit {
             && self.added.is_empty()
             && self.removed_images.is_empty()
             && self.added_images.is_empty()
+            && self.removed_texts.is_empty()
+            && self.added_texts.is_empty()
     }
 
     pub fn inverse(&self) -> Self {
@@ -133,6 +170,8 @@ impl Edit {
             added: self.removed.clone(),
             removed_images: self.added_images.clone(),
             added_images: self.removed_images.clone(),
+            removed_texts: self.added_texts.clone(),
+            added_texts: self.removed_texts.clone(),
         }
     }
 
@@ -151,15 +190,23 @@ impl Edit {
                 None => ib,
             });
         }
+        for txt in self.removed_texts.iter().chain(self.added_texts.iter()) {
+            let tb = txt.bounds();
+            acc = Some(match acc {
+                Some(b) => b.union(tb),
+                None => tb,
+            });
+        }
         acc
     }
 }
 
-/// Modelo de uma página (traços, imagens e índice espacial), espelhando `PageModel`.
+/// Modelo de uma página (traços, imagens, textos e índice espacial), espelhando `PageModel`.
 #[derive(Debug, Clone)]
 pub struct PageModel {
     by_id: HashMap<i64, Stroke>,
     images_by_id: HashMap<i64, PageImage>,
+    texts_by_id: HashMap<i64, PageText>,
     grid: SpatialGrid,
     next_id: i64,
     next_z: i64,
@@ -176,6 +223,7 @@ impl PageModel {
         Self {
             by_id: HashMap::new(),
             images_by_id: HashMap::new(),
+            texts_by_id: HashMap::new(),
             grid: SpatialGrid::new(256.0),
             next_id: 1,
             next_z: 1,
@@ -188,6 +236,10 @@ impl PageModel {
 
     pub fn image_count(&self) -> usize {
         self.images_by_id.len()
+    }
+
+    pub fn text_count(&self) -> usize {
+        self.texts_by_id.len()
     }
 
     pub fn new_id(&mut self) -> i64 {
@@ -273,6 +325,33 @@ impl PageModel {
             .find(|img| img.contains_point(x, y, margin))
     }
 
+    pub fn add_text(&mut self, txt: PageText) {
+        if txt.id >= self.next_id {
+            self.next_id = txt.id + 1;
+        }
+        if txt.z >= self.next_z {
+            self.next_z = txt.z + 1;
+        }
+        self.texts_by_id.insert(txt.id, txt);
+    }
+
+    pub fn remove_text(&mut self, id: i64) -> Option<PageText> {
+        self.texts_by_id.remove(&id)
+    }
+
+    pub fn all_texts(&self) -> Vec<PageText> {
+        let mut list: Vec<PageText> = self.texts_by_id.values().cloned().collect();
+        list.sort_by_key(|t| (t.z, t.id));
+        list
+    }
+
+    pub fn top_text_at(&self, x: f32, y: f32, margin: f32) -> Option<PageText> {
+        let list = self.all_texts();
+        list.into_iter()
+            .rev()
+            .find(|t| t.contains_point(x, y, margin))
+    }
+
     pub fn query(&self, b: RectBox) -> Vec<Stroke> {
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
@@ -312,11 +391,27 @@ impl PageModel {
         for img in &edit.added_images {
             self.add_image(img.clone());
         }
+        for txt in &edit.removed_texts {
+            self.remove_text(txt.id);
+        }
+        for txt in &edit.added_texts {
+            self.add_text(txt.clone());
+        }
     }
 
     pub fn load_all(&mut self, strokes: Vec<Stroke>, images: Vec<PageImage>) {
+        self.load_all_with_texts(strokes, images, Vec::new());
+    }
+
+    pub fn load_all_with_texts(
+        &mut self,
+        strokes: Vec<Stroke>,
+        images: Vec<PageImage>,
+        texts: Vec<PageText>,
+    ) {
         self.by_id.clear();
         self.images_by_id.clear();
+        self.texts_by_id.clear();
         self.grid.clear();
         self.next_id = 1;
         self.next_z = 1;
@@ -325,6 +420,9 @@ impl PageModel {
         }
         for img in images {
             self.add_image(img);
+        }
+        for txt in texts {
+            self.add_text(txt);
         }
     }
 }

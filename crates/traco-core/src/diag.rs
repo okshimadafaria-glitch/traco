@@ -1,4 +1,138 @@
-use std::sync::Mutex;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB
+
+/// Garante que as subpastas `logs` e `cache` existam dentro de `base` e sejam graváveis.
+pub fn prepare_logs_cache_dir(base: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let logs_dir = base.join("logs");
+    let cache_dir = base.join("cache");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&cache_dir)?;
+    let probe = logs_dir.join(".traco_write_probe");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&probe)?;
+        f.write_all(b"ok")?;
+    }
+    let _ = fs::remove_file(&probe);
+    Ok((logs_dir, cache_dir))
+}
+
+/// Gerenciador de logs em disco e pasta de cache do aplicativo.
+#[derive(Debug)]
+pub struct AppLogger {
+    base_dir: Mutex<PathBuf>,
+}
+
+impl AppLogger {
+    pub fn new(base_dir: PathBuf) -> Self {
+        let _ = prepare_logs_cache_dir(&base_dir);
+        Self {
+            base_dir: Mutex::new(base_dir),
+        }
+    }
+
+    pub fn base_dir(&self) -> PathBuf {
+        self.base_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| PathBuf::from(".traco_cache"))
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.base_dir().join("logs")
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.base_dir().join("cache")
+    }
+
+    pub fn log_file_path(&self) -> PathBuf {
+        self.logs_dir().join("traco.log")
+    }
+
+    /// Valida e altera a pasta base de logs e cache em tempo de execução.
+    pub fn set_base_dir(&self, new_base: PathBuf) -> io::Result<()> {
+        prepare_logs_cache_dir(&new_base)?;
+        let prev = if let Ok(mut g) = self.base_dir.lock() {
+            let old = g.clone();
+            *g = new_base.clone();
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(old) = prev {
+            if old != new_base {
+                self.log(
+                    "INFO",
+                    &format!(
+                        "Pasta de logs e cache alterada de '{}' para '{}'",
+                        old.display(),
+                        new_base.display()
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Grava uma linha de log em `<base>/logs/traco.log` com rotação simples.
+    pub fn log(&self, level: &str, message: &str) {
+        let Ok(base) = self.base_dir.lock() else {
+            return;
+        };
+        let logs_dir = base.join("logs");
+        if fs::create_dir_all(&logs_dir).is_err() {
+            return;
+        }
+        let log_path = logs_dir.join("traco.log");
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() >= MAX_LOG_BYTES {
+                let old_path = logs_dir.join("traco.log.old");
+                let _ = fs::remove_file(&old_path);
+                let _ = fs::rename(&log_path, &old_path);
+            }
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(file, "[{ts_ms}] [{level}] {message}");
+        }
+    }
+
+    /// Remove todos os arquivos e subpastas dentro de `<base>/cache`.
+    pub fn clear_cache(&self) -> io::Result<usize> {
+        let cache_dir = self.cache_dir();
+        if !cache_dir.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for entry in fs::read_dir(&cache_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+            removed += 1;
+        }
+        self.log(
+            "INFO",
+            &format!("Cache limpo ({removed} item(ns) removido(s))"),
+        );
+        Ok(removed)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Ring {
@@ -78,6 +212,7 @@ struct InnerStats {
     pub touches: u64,
     pub last_error: Option<String>,
     pub error_seq: u64,
+    pub logger: Option<Arc<AppLogger>>,
 }
 
 /// Métricas de diagnóstico de entrada e renderização, espelhando `diag/InputStats.kt`.
@@ -118,7 +253,14 @@ impl InputStats {
                 touches: 0,
                 last_error: None,
                 error_seq: 0,
+                logger: None,
             }),
+        }
+    }
+
+    pub fn attach_logger(&self, logger: Arc<AppLogger>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.logger = Some(logger);
         }
     }
 
@@ -189,9 +331,15 @@ impl InputStats {
     }
 
     pub fn report_error(&self, where_str: &str, msg: &str) {
-        if let Ok(mut g) = self.inner.lock() {
+        let logger = if let Ok(mut g) = self.inner.lock() {
             g.last_error = Some(format!("{where_str}: {msg}"));
             g.error_seq += 1;
+            g.logger.clone()
+        } else {
+            None
+        };
+        if let Some(logger) = logger {
+            logger.log("ERROR", &format!("{where_str}: {msg}"));
         }
     }
 

@@ -174,6 +174,15 @@ pub fn default_app_data_dir() -> PathBuf {
     }
 }
 
+/// Diretório padrão de logs e cache do sistema operacional.
+pub fn default_app_logs_cache_dir() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("app", "traco", "Traco") {
+        proj.cache_dir().to_path_buf()
+    } else {
+        PathBuf::from(".traco_cache")
+    }
+}
+
 /// Repositório da biblioteca de cadernos (`index.json` v3), espelhando `LibraryRepository.kt`.
 pub struct LibraryRepository {
     pub root: PathBuf,
@@ -335,7 +344,6 @@ impl LibraryRepository {
         {
             let mut file = fs::File::create(&tmp)?;
             io::Write::write_all(&mut file, json.as_bytes())?;
-            file.sync_all()?;
         }
         if fs::rename(&tmp, &target).is_err() {
             let _ = fs::remove_file(&target);
@@ -446,6 +454,32 @@ impl LibraryRepository {
         for nb in &mut self.notebooks {
             if nb.folder == name {
                 nb.folder.clear();
+            }
+        }
+        let _ = self.persist();
+    }
+
+    pub fn rename_folder(&mut self, old_name: &str, new_name: &str) {
+        let clean = new_name.trim();
+        if clean.is_empty() || clean == old_name {
+            return;
+        }
+        for f in &mut self.folders {
+            if f == old_name {
+                *f = clean.to_string();
+            }
+        }
+        // Remove duplicatas caso já exista pasta com o novo nome
+        let mut seen = Vec::with_capacity(self.folders.len());
+        for f in self.folders.drain(..) {
+            if !seen.contains(&f) {
+                seen.push(f);
+            }
+        }
+        self.folders = seen;
+        for nb in &mut self.notebooks {
+            if nb.folder == old_name {
+                nb.folder = clean.to_string();
             }
         }
         let _ = self.persist();

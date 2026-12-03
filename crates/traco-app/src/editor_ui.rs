@@ -3,17 +3,20 @@ use traco_core::doc::PaperType;
 use traco_core::eraser::EraserMode;
 use traco_core::library::{LibraryRepository, Notebook};
 use traco_core::model::{PenType, StrokeStyle, StrokeWidth};
-use traco_core::settings::{AppSettings, LaserMode};
+use traco_core::settings::{AppSettings, LaserMode, ToolbarPosition};
 use traco_core::shapes::{ShapeFactory, ShapeKind};
 use traco_render::exporter::Exporter;
 use traco_render::paper_painter::PaperPainter;
 
 use crate::canvas::{CanvasController, ToolSelection};
 use crate::components::{draw_color_wheel, draw_shape_preview, draw_timer_badge};
-use crate::icons::{icon_button, inline_icon, Icon};
+use crate::icons::{
+    flat_icon_button, icon_button, inline_icon, paint_chevron_down, paint_grip_dots, paint_icon,
+    Icon,
+};
 use crate::theme::{
-    argb_opaque_egui, Palette, BRAND_INDIGO, HIGHLIGHTER_COLORS, LASER_COLORS, LASER_WIDTH_PRESETS,
-    TOP_HAIRLINE,
+    argb_opaque_egui, font_medium, Palette, BRAND_INDIGO, HIGHLIGHTER_COLORS, LASER_COLORS,
+    LASER_WIDTH_PRESETS, TOP_HAIRLINE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +38,7 @@ pub enum BarTool {
     Eraser,
     Lasso,
     Shapes,
+    Text,
     Image,
     Laser,
 }
@@ -46,6 +50,7 @@ impl BarTool {
         Self::Eraser,
         Self::Lasso,
         Self::Shapes,
+        Self::Text,
         Self::Image,
         Self::Laser,
     ];
@@ -57,6 +62,7 @@ impl BarTool {
             Self::Eraser => "eraser",
             Self::Lasso => "lasso",
             Self::Shapes => "shapes",
+            Self::Text => "text",
             Self::Image => "image",
             Self::Laser => "laser",
         }
@@ -69,6 +75,7 @@ impl BarTool {
             Self::Eraser => "Borracha",
             Self::Lasso => "Laço",
             Self::Shapes => "Formas",
+            Self::Text => "Texto",
             Self::Image => "Imagem",
             Self::Laser => "Laser",
         }
@@ -81,6 +88,7 @@ impl BarTool {
             Self::Eraser => Icon::Eraser,
             Self::Lasso => Icon::Lasso,
             Self::Shapes => Icon::Shapes,
+            Self::Text => Icon::Text,
             Self::Image => Icon::Image,
             Self::Laser => Icon::Laser,
         }
@@ -120,12 +128,22 @@ pub fn size_presets(pen: PenType) -> [f32; 3] {
 pub struct EditorUiState {
     pub active_pen: PenType,
     pub active_shape: ShapeKind,
+    pub hand_move_mode: bool,
     pub popover: ActivePopover,
     pub focus_mode: bool,
     pub os_fullscreen_applied: bool,
     pub focus_minimized: bool,
     pub shape_group_filter: String,
     pub recolor_expanded: bool,
+    // Barra arrastável estilo Photoshop
+    pub dragging_toolbar: bool,
+    // Digitação direta do número da página
+    pub page_input_active: bool,
+    pub page_input_buf: String,
+    pub page_input_just_opened: bool,
+    // Sub-barra flutuante com auto-recolher por proximidade do mouse
+    pub sub_bar_reveal_until_s: f64,
+    pub sub_bar_last_rect: Option<egui::Rect>,
 }
 
 impl Default for EditorUiState {
@@ -133,12 +151,19 @@ impl Default for EditorUiState {
         Self {
             active_pen: PenType::Fountain,
             active_shape: ShapeKind::Rect,
+            hand_move_mode: true,
             popover: ActivePopover::None,
             focus_mode: false,
             os_fullscreen_applied: false,
             focus_minimized: false,
             shape_group_filter: "Todas".to_string(),
             recolor_expanded: false,
+            dragging_toolbar: false,
+            page_input_active: false,
+            page_input_buf: String::new(),
+            page_input_just_opened: false,
+            sub_bar_reveal_until_s: 0.0,
+            sub_bar_last_rect: None,
         }
     }
 }
@@ -188,6 +213,7 @@ pub fn show_editor_screen(
                 egui::Key::Num5,
                 egui::Key::Num6,
                 egui::Key::Num7,
+                egui::Key::Num8,
             ];
             for (idx, k) in num_keys.iter().enumerate() {
                 if !i.modifiers.ctrl && !i.modifiers.command && i.key_pressed(*k) {
@@ -214,174 +240,337 @@ pub fn show_editor_screen(
         settings.paper_tone
     };
 
-    // 1) Barra Principal (46px) + Sub-barra Contextual (42px) quando fora da Tela Limpa
+    // 1) Barra Principal acoplável estilo Photoshop (Topo / Inferior / Esquerda / Direita)
+    let mut toolbar_rect = egui::Rect::NOTHING;
     if !ui_state.focus_mode {
-        egui::TopBottomPanel::top("traco_top_bar")
-            .exact_height(46.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.top_bar)
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .stroke(Stroke::new(1.0_f32, TOP_HAIRLINE)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Esquerda: Biblioteca + Título + Undo/Redo em cápsula
-                    if top_bar_icon_btn(ui, Icon::Library, "Voltar à Biblioteca", false) {
-                        if ui_state.focus_mode {
-                            ui_state.focus_mode = false;
-                            ui_state.os_fullscreen_applied = false;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                        }
-                        canvas.save_now();
-                        repo.set_last_page(&notebook.id, canvas.current_page);
-                        action = EditorAction::CloseToLibrary;
+        let bar_frame = egui::Frame::NONE
+            .fill(pal.top_bar)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0_f32, TOP_HAIRLINE));
+
+        let bar_pos = settings.toolbar_position;
+        let is_horizontal = matches!(bar_pos, ToolbarPosition::Top | ToolbarPosition::Bottom);
+
+        let render_bar = |ui: &mut egui::Ui| {
+            let draw_contents = |ui: &mut egui::Ui| {
+                // Alça de arraste estilo Photoshop (grip 6 pontos)
+                let grip_size = if is_horizontal {
+                    Vec2::new(14.0, 28.0)
+                } else {
+                    Vec2::new(28.0, 14.0)
+                };
+                let (grip_rect, grip_resp) = ui.allocate_exact_size(grip_size, Sense::drag());
+                let grip_col = if ui_state.dragging_toolbar || grip_resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(0x74, 0x7B, 0x8A)
+                };
+                paint_grip_dots(ui.painter(), grip_rect, is_horizontal, grip_col);
+                if grip_resp.drag_started() {
+                    ui_state.dragging_toolbar = true;
+                }
+                grip_resp.on_hover_text("Arraste para fixar a barra no topo, laterais ou base");
+
+                // Biblioteca + Título (título visível na barra horizontal)
+                if top_bar_icon_btn(ui, Icon::Library, "Voltar à Biblioteca", false) {
+                    if ui_state.focus_mode {
+                        ui_state.focus_mode = false;
+                        ui_state.os_fullscreen_applied = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     }
+                    canvas.save_now();
+                    repo.set_last_page(&notebook.id, canvas.current_page);
+                    action = EditorAction::CloseToLibrary;
+                }
+                if is_horizontal {
                     ui.label(
-                        RichText::new(notebook.title.chars().take(18).collect::<String>())
-                            .strong()
-                            .size(13.0)
+                        RichText::new(notebook.title.chars().take(22).collect::<String>())
+                            .font(font_medium(13.0))
                             .color(Color32::WHITE),
                     );
-                    ui.add_space(6.0);
-                    egui::Frame::NONE
-                        .fill(Color32::from_white_alpha(14))
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::symmetric(3, 1))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_enabled_ui(canvas.history.can_undo(), |ui| {
-                                    if top_bar_icon_btn(ui, Icon::Undo, "Desfazer (Ctrl+Z)", false) {
-                                        canvas.undo(now_s);
-                                    }
-                                });
-                                ui.add_enabled_ui(canvas.history.can_redo(), |ui| {
-                                    if top_bar_icon_btn(ui, Icon::Redo, "Refazer (Ctrl+Shift+Z)", false) {
-                                        canvas.redo(now_s);
-                                    }
-                                });
-                            });
-                        });
+                }
+                ui.separator();
+                ui.add_enabled_ui(canvas.history.can_undo(), |ui| {
+                    if top_bar_icon_btn(ui, Icon::Undo, "Desfazer (Ctrl+Z)", false) {
+                        canvas.undo(now_s);
+                    }
+                });
+                ui.add_enabled_ui(canvas.history.can_redo(), |ui| {
+                    if top_bar_icon_btn(ui, Icon::Redo, "Refazer (Ctrl+Shift+Z)", false) {
+                        canvas.redo(now_s);
+                    }
+                });
 
-                    ui.separator();
+                ui.separator();
 
-                    // Centro: Ferramentas ordenadas + separador + Mão (igual à imagem)
-                    let tools = BarTool::ordered(&settings.bar_tools);
-                    for t in tools {
-                        let active = is_bar_tool_active(t, canvas.tool);
-                        if top_bar_icon_btn(ui, t.icon(ui_state.active_pen), t.label(), active) {
-                            if active && t == BarTool::Pen {
-                                toggle_popover(&mut ui_state.popover, ActivePopover::PenCalibration);
-                            } else if active && t == BarTool::Shapes {
-                                toggle_popover(&mut ui_state.popover, ActivePopover::Shapes);
-                            } else {
-                                select_bar_tool(t, ui_state, settings, canvas, now_s);
-                            }
+                // Ferramentas ordenadas + Mão/Mover
+                let tools = BarTool::ordered(&settings.bar_tools);
+                for t in tools {
+                    let active = is_bar_tool_active(t, canvas.tool);
+                    if top_bar_icon_btn(ui, t.icon(ui_state.active_pen), t.label(), active) {
+                        ui_state.sub_bar_reveal_until_s = now_s + 1.8;
+                        if active && t == BarTool::Pen {
+                            toggle_popover(&mut ui_state.popover, ActivePopover::PenCalibration);
+                        } else if active && t == BarTool::Shapes {
+                            toggle_popover(&mut ui_state.popover, ActivePopover::Shapes);
+                        } else {
+                            select_bar_tool(t, ui_state, settings, canvas, now_s);
                         }
                     }
-                    ui.separator();
+                }
+                ui.separator();
+                let hand_active = matches!(canvas.tool, ToolSelection::Hand { .. });
+                let hand_tip = if hand_active && ui_state.hand_move_mode {
+                    "Mover elementos (clique novamente para alternar com Mão)"
+                } else if hand_active {
+                    "Mão / navegar visualização (clique novamente para alternar com Mover)"
+                } else {
+                    "Mover elementos / Mão (navegar página)"
+                };
+                if top_bar_icon_btn(ui, Icon::Hand, hand_tip, hand_active) {
+                    ui_state.popover = ActivePopover::None;
+                    ui_state.sub_bar_reveal_until_s = now_s + 1.8;
+                    if hand_active {
+                        ui_state.hand_move_mode = !ui_state.hand_move_mode;
+                    }
+                    canvas.tool = ToolSelection::Hand {
+                        move_mode: ui_state.hand_move_mode,
+                    };
+                }
+
+                // Ações da direita / base: Página X/Y (editável), Nova página, Exportar, Tela Limpa, Mais
+                let end_layout = if is_horizontal {
+                    egui::Layout::right_to_left(egui::Align::Center)
+                } else {
+                    egui::Layout::bottom_up(egui::Align::Center)
+                };
+                ui.with_layout(end_layout, |ui| {
                     if top_bar_icon_btn(
                         ui,
-                        Icon::Hand,
-                        if settings.finger_draw_enabled {
-                            "Escrever com o dedo (ativo)"
-                        } else {
-                            "Navegar com o dedo / mão"
-                        },
-                        settings.finger_draw_enabled,
+                        Icon::More,
+                        "Mais opções",
+                        ui_state.popover == ActivePopover::More,
                     ) {
-                        settings.finger_draw_enabled = !settings.finger_draw_enabled;
-                        settings_changed = true;
+                        toggle_popover(&mut ui_state.popover, ActivePopover::More);
+                    }
+                    if top_bar_icon_btn(ui, Icon::Fullscreen, "Tela limpa (F11)", false) {
+                        ui_state.focus_mode = true;
+                        ui_state.popover = ActivePopover::None;
+                    }
+                    if top_bar_icon_btn(ui, Icon::Export, "Exportar PDF (Ctrl+E)", false) {
+                        trigger_export_pdf(notebook, repo, canvas, settings, now_s);
+                    }
+                    if top_bar_icon_btn(ui, Icon::AddPage, "Adicionar página", false) {
+                        canvas.save_now();
+                        if let Some(new_idx) = repo.add_page(&notebook.id, canvas.current_page) {
+                            action = EditorAction::ReloadNotebook(new_idx);
+                        }
                     }
 
-                    // Direita: Página X/Y, Nova página, Exportar PDF, Tela Limpa, Mais
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if top_bar_icon_btn(
-                            ui,
-                            Icon::More,
-                            "Mais opções",
-                            ui_state.popover == ActivePopover::More,
-                        ) {
-                            toggle_popover(&mut ui_state.popover, ActivePopover::More);
-                        }
-                        if top_bar_icon_btn(ui, Icon::Fullscreen, "Tela limpa (F11)", false) {
-                            ui_state.focus_mode = true;
-                            ui_state.popover = ActivePopover::None;
-                        }
-                        if top_bar_icon_btn(ui, Icon::Export, "Exportar PDF (Ctrl+E)", false) {
-                            trigger_export_pdf(notebook, repo, canvas, settings, now_s);
-                        }
-                        if top_bar_icon_btn(ui, Icon::AddPage, "Adicionar página", false) {
-                            canvas.save_now();
-                            if let Some(new_idx) = repo.add_page(&notebook.id, canvas.current_page) {
-                                action = EditorAction::ReloadNotebook(new_idx);
-                            }
-                        }
-                        let page_lbl = format!(
-                            "{}/{}",
-                            canvas.current_page + 1,
-                            canvas.page_count().max(1)
-                        );
-                        let page_pill = egui::Frame::NONE
-                            .fill(if ui_state.popover == ActivePopover::ScreenOptions {
-                                BRAND_INDIGO
-                            } else {
-                                Color32::from_white_alpha(20)
-                            })
-                            .corner_radius(9.0)
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    inline_icon(ui, Icon::ScreenView, 15.0, Color32::WHITE);
-                                    ui.label(
-                                        RichText::new(page_lbl)
-                                            .color(Color32::WHITE)
-                                            .size(12.5)
-                                            .strong(),
+                    // Indicador de página X/Y: clique no número para digitar a página desejada
+                    let total_pages = canvas.page_count().max(1);
+                    let cur_one_based = canvas.current_page + 1;
+                    let pill_fill = if ui_state.popover == ActivePopover::ScreenOptions
+                        || ui_state.page_input_active
+                    {
+                        BRAND_INDIGO
+                    } else {
+                        Color32::from_white_alpha(20)
+                    };
+                    egui::Frame::NONE
+                        .fill(pill_fill)
+                        .corner_radius(7.0)
+                        .inner_margin(egui::Margin::symmetric(if is_horizontal { 7 } else { 4 }, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui_state.page_input_active {
+                                    let te = ui.add(
+                                        egui::TextEdit::singleline(&mut ui_state.page_input_buf)
+                                            .desired_width(28.0)
+                                            .frame(false)
+                                            .text_color(Color32::WHITE)
+                                            .font(font_medium(12.0)),
                                     );
-                                });
-                            })
-                            .response
-                            .interact(Sense::click())
-                            .on_hover_text("Página e Visualização");
-                        if page_pill.clicked() {
-                            toggle_popover(&mut ui_state.popover, ActivePopover::ScreenOptions);
-                        }
-                    });
+                                    if ui_state.page_input_just_opened {
+                                        te.request_focus();
+                                        ui_state.page_input_just_opened = false;
+                                    }
+                                    if is_horizontal {
+                                        ui.label(
+                                            RichText::new(format!("/{total_pages}"))
+                                                .color(Color32::from_white_alpha(190))
+                                                .size(12.0),
+                                        );
+                                    }
+                                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    if enter {
+                                        if let Ok(p) = ui_state.page_input_buf.trim().parse::<usize>()
+                                        {
+                                            let target = p.clamp(1, total_pages) - 1;
+                                            canvas.scroll_to_page(target);
+                                        }
+                                        ui_state.page_input_active = false;
+                                    } else if esc || te.lost_focus() {
+                                        ui_state.page_input_active = false;
+                                    }
+                                } else {
+                                    let lbl = if is_horizontal {
+                                        format!("{cur_one_based}/{total_pages}")
+                                    } else {
+                                        format!("{cur_one_based}")
+                                    };
+                                    let num_resp = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl)
+                                                    .color(Color32::WHITE)
+                                                    .font(font_medium(12.0)),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Clique para digitar o número da página");
+                                    if num_resp.clicked() {
+                                        ui_state.page_input_active = true;
+                                        ui_state.page_input_buf = cur_one_based.to_string();
+                                        ui_state.page_input_just_opened = true;
+                                    }
+                                }
+
+                                if is_horizontal {
+                                    let (chev_rect, chev_resp) = ui
+                                        .allocate_exact_size(Vec2::new(14.0, 18.0), Sense::click());
+                                    paint_chevron_down(
+                                        ui.painter(),
+                                        chev_rect.center(),
+                                        8.5,
+                                        Color32::WHITE,
+                                    );
+                                    if chev_resp
+                                        .on_hover_text("Opções de página e visualização")
+                                        .clicked()
+                                    {
+                                        toggle_popover(
+                                            &mut ui_state.popover,
+                                            ActivePopover::ScreenOptions,
+                                        );
+                                    }
+                                }
+                            });
+                        });
                 });
+            };
+
+            if is_horizontal {
+                ui.horizontal_centered(draw_contents);
+            } else {
+                ui.vertical_centered(draw_contents);
+            }
+        };
+
+        toolbar_rect = match bar_pos {
+            ToolbarPosition::Top => egui::TopBottomPanel::top("traco_top_bar")
+                .exact_height(46.0)
+                .frame(bar_frame)
+                .show(ctx, render_bar)
+                .response
+                .rect,
+            ToolbarPosition::Bottom => egui::TopBottomPanel::bottom("traco_top_bar")
+                .exact_height(46.0)
+                .frame(bar_frame)
+                .show(ctx, render_bar)
+                .response
+                .rect,
+            ToolbarPosition::Left => egui::SidePanel::left("traco_top_bar")
+                .exact_width(50.0)
+                .resizable(false)
+                .frame(bar_frame)
+                .show(ctx, render_bar)
+                .response
+                .rect,
+            ToolbarPosition::Right => egui::SidePanel::right("traco_top_bar")
+                .exact_width(50.0)
+                .resizable(false)
+                .frame(bar_frame)
+                .show(ctx, render_bar)
+                .response
+                .rect,
+        };
+
+        // Arraste estilo Photoshop: mostra zona de encaixe nas bordas; soltar no meio volta pro topo
+        if ui_state.dragging_toolbar {
+            let screen = ctx.screen_rect();
+            let ptr = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+            let edge_snap = 96.0;
+            let hovered_edge = ptr.and_then(|p| {
+                let d_top = (p.y - screen.top()).abs();
+                let d_bot = (screen.bottom() - p.y).abs();
+                let d_left = (p.x - screen.left()).abs();
+                let d_right = (screen.right() - p.x).abs();
+                let min_d = d_top.min(d_bot).min(d_left).min(d_right);
+                if min_d > edge_snap {
+                    None
+                } else if min_d == d_top {
+                    Some(ToolbarPosition::Top)
+                } else if min_d == d_bot {
+                    Some(ToolbarPosition::Bottom)
+                } else if min_d == d_left {
+                    Some(ToolbarPosition::Left)
+                } else {
+                    Some(ToolbarPosition::Right)
+                }
             });
 
-        // 2) Sub-barra Contextual (42px) com cápsula centralizada (igual à imagem)
-        if settings.show_sub_toolbar {
-            egui::TopBottomPanel::top("traco_sub_bar")
-                .exact_height(44.0)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(pal.sub_bg)
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .stroke(Stroke::new(1.0_f32, pal.sub_divider)),
-                )
-                .show(ctx, |ui| {
-                    ui.vertical_centered(|ui| {
-                        egui::Frame::NONE
-                            .fill(pal.sub_group_bg)
-                            .corner_radius(13.0)
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    draw_sub_bar_content(
-                                        ui,
-                                        canvas,
-                                        ui_state,
-                                        settings,
-                                        pal,
-                                        now_s,
-                                        &mut settings_changed,
-                                    );
-                                });
-                            });
-                    });
-                });
+            let target = hovered_edge.unwrap_or(ToolbarPosition::Top);
+            let preview_rect = match target {
+                ToolbarPosition::Top => {
+                    egui::Rect::from_min_max(screen.min, Pos2::new(screen.right(), screen.top() + 46.0))
+                }
+                ToolbarPosition::Bottom => egui::Rect::from_min_max(
+                    Pos2::new(screen.left(), screen.bottom() - 46.0),
+                    screen.max,
+                ),
+                ToolbarPosition::Left => {
+                    egui::Rect::from_min_max(screen.min, Pos2::new(screen.left() + 50.0, screen.bottom()))
+                }
+                ToolbarPosition::Right => egui::Rect::from_min_max(
+                    Pos2::new(screen.right() - 50.0, screen.top()),
+                    screen.max,
+                ),
+            };
+
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("toolbar_dock_preview"),
+            ));
+            painter.rect(
+                preview_rect.shrink(4.0),
+                8.0,
+                Color32::from_rgba_unmultiplied(0x5B, 0x7C, 0xFF, 48),
+                Stroke::new(2.0_f32, BRAND_INDIGO),
+                egui::StrokeKind::Inside,
+            );
+            let hint_lbl = if hovered_edge.is_some() {
+                format!("Soltar para fixar: {}", target.label())
+            } else {
+                "Soltar no meio retorna para o Topo".to_string()
+            };
+            painter.text(
+                preview_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                hint_lbl,
+                font_medium(12.5),
+                Color32::WHITE,
+            );
+
+            if ctx.input(|i| !i.pointer.any_down()) {
+                ui_state.dragging_toolbar = false;
+                if settings.toolbar_position != target {
+                    settings.toolbar_position = target;
+                    settings_changed = true;
+                }
+            }
         }
     }
 
@@ -393,6 +582,107 @@ pub fn show_editor_screen(
             canvas.ui(ui, settings, pal.dark, effective_tone, &mut toggle_eraser)
         })
         .inner;
+
+    // 3b) Sub-barra contextual parcial e flutuante com auto-recolher por proximidade do mouse
+    if !ui_state.focus_mode && settings.show_sub_toolbar {
+        let ptr = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let sub_popover_open = matches!(
+            ui_state.popover,
+            ActivePopover::PenCalibration
+                | ActivePopover::DashStyle
+                | ActivePopover::ColorWheel
+                | ActivePopover::Shapes
+        );
+        let near_toolbar = ptr
+            .map(|p| toolbar_rect.expand(36.0).contains(p))
+            .unwrap_or(false);
+        let near_sub_bar = ptr
+            .and_then(|p| ui_state.sub_bar_last_rect.map(|r| r.expand(32.0).contains(p)))
+            .unwrap_or(false);
+        let recently_switched = now_s < ui_state.sub_bar_reveal_until_s;
+        let expanded = near_toolbar || near_sub_bar || sub_popover_open || recently_switched;
+
+        let (anchor, offset) = match settings.toolbar_position {
+            ToolbarPosition::Top => (egui::Align2::CENTER_TOP, [0.0, toolbar_rect.height() + 8.0]),
+            ToolbarPosition::Bottom => (
+                egui::Align2::CENTER_BOTTOM,
+                [0.0, -(toolbar_rect.height() + 8.0)],
+            ),
+            ToolbarPosition::Left => (
+                egui::Align2::LEFT_TOP,
+                [toolbar_rect.width() + 10.0, 12.0],
+            ),
+            ToolbarPosition::Right => (
+                egui::Align2::RIGHT_TOP,
+                [-(toolbar_rect.width() + 10.0), 12.0],
+            ),
+        };
+
+        if expanded {
+            let area_resp = egui::Area::new(egui::Id::new("floating_sub_bar"))
+                .anchor(anchor, offset)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(pal.sub_group_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.outline))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 14,
+                            spread: 0,
+                            color: Color32::from_black_alpha(55),
+                        })
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                draw_sub_bar_content(
+                                    ui,
+                                    canvas,
+                                    ui_state,
+                                    settings,
+                                    pal,
+                                    now_s,
+                                    &mut settings_changed,
+                                );
+                            });
+                        });
+                });
+            ui_state.sub_bar_last_rect = Some(area_resp.response.rect);
+        } else {
+            // Estado recolhido: alça discreta próxima à barra principal
+            let tab_offset = match settings.toolbar_position {
+                ToolbarPosition::Top => [0.0, toolbar_rect.height() + 3.0],
+                ToolbarPosition::Bottom => [0.0, -(toolbar_rect.height() + 3.0)],
+                ToolbarPosition::Left => [toolbar_rect.width() + 4.0, 14.0],
+                ToolbarPosition::Right => [-(toolbar_rect.width() + 4.0), 14.0],
+            };
+            let tab_resp = egui::Area::new(egui::Id::new("floating_sub_bar_tab"))
+                .anchor(anchor, tab_offset)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(42.0, 10.0), Sense::hover());
+                    ui.painter().rect(
+                        r,
+                        5.0,
+                        pal.sub_group_bg,
+                        Stroke::new(1.0_f32, pal.outline),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(r.center().x - 9.0, r.center().y),
+                            Pos2::new(r.center().x + 9.0, r.center().y),
+                        ],
+                        Stroke::new(2.0_f32, pal.sub_fg_dim),
+                    );
+                    if resp.hovered() {
+                        ui_state.sub_bar_reveal_until_s = now_s + 0.4;
+                    }
+                });
+            ui_state.sub_bar_last_rect = Some(tab_resp.response.rect);
+        }
+    }
 
     if toggle_eraser {
         canvas.tool = match canvas.tool {
@@ -730,12 +1020,19 @@ pub fn show_editor_screen(
 }
 
 fn top_bar_icon_btn(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> bool {
-    let fill = if active {
-        BRAND_INDIGO
-    } else {
-        Color32::from_white_alpha(18)
-    };
-    icon_button(ui, icon, tooltip, Vec2::new(34.0, 30.0), fill, Color32::WHITE, 9.0).clicked()
+    flat_icon_button(
+        ui,
+        icon,
+        tooltip,
+        Vec2::new(32.0, 28.0),
+        active,
+        BRAND_INDIGO,
+        Color32::from_white_alpha(20),
+        Color32::from_rgb(0xB4, 0xBB, 0xC9),
+        Color32::WHITE,
+        7.0,
+    )
+    .clicked()
 }
 
 fn is_bar_tool_active(t: BarTool, sel: ToolSelection) -> bool {
@@ -745,6 +1042,7 @@ fn is_bar_tool_active(t: BarTool, sel: ToolSelection) -> bool {
         (BarTool::Eraser, ToolSelection::Eraser) => true,
         (BarTool::Lasso, ToolSelection::Select { .. }) => true,
         (BarTool::Shapes, ToolSelection::Shape(_)) => true,
+        (BarTool::Text, ToolSelection::Text) => true,
         (BarTool::Image, ToolSelection::Image) => true,
         (BarTool::Laser, ToolSelection::Laser) => true,
         _ => false,
@@ -759,6 +1057,7 @@ fn select_bar_tool(
     now_s: f64,
 ) {
     ui_state.popover = ActivePopover::None;
+    canvas.commit_editing_text(now_s);
     match t {
         BarTool::Pen => canvas.tool = ToolSelection::Pen(ui_state.active_pen),
         BarTool::Highlighter => canvas.tool = ToolSelection::Pen(PenType::Highlighter),
@@ -769,6 +1068,7 @@ fn select_bar_tool(
             };
         }
         BarTool::Shapes => canvas.tool = ToolSelection::Shape(ui_state.active_shape),
+        BarTool::Text => canvas.tool = ToolSelection::Text,
         BarTool::Laser => canvas.tool = ToolSelection::Laser,
         BarTool::Image => {
             canvas.tool = ToolSelection::Image;
@@ -797,6 +1097,82 @@ fn toggle_popover(cur: &mut ActivePopover, target: ActivePopover) {
     }
 }
 
+/// Botão padronizado da sub-barra: ícone à esquerda e texto à direita, alinhados verticalmente em um único botão.
+fn sub_bar_btn(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    active: bool,
+    with_chevron: bool,
+    primary_style: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let font = font_medium(12.5);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        font,
+        Color32::WHITE,
+    );
+    let icon_w = if icon.is_some() { 15.0 + 6.0 } else { 0.0 };
+    let chev_w = if with_chevron { 6.0 + 9.0 } else { 0.0 };
+    let pad_x = 10.0;
+    let w = (pad_x * 2.0 + icon_w + galley.size().x + chev_w).ceil();
+    let h = 28.0;
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hovered = resp.hovered();
+
+    let (fill, fg, border) = if primary_style {
+        (
+            if hovered {
+                pal.primary.gamma_multiply(1.08)
+            } else {
+                pal.primary
+            },
+            pal.on_primary,
+            Stroke::NONE,
+        )
+    } else if active {
+        (
+            pal.primary_container,
+            pal.on_primary_container,
+            Stroke::new(1.0_f32, pal.primary.gamma_multiply(0.5)),
+        )
+    } else if hovered {
+        (pal.sub_active_slot, pal.sub_fg, Stroke::NONE)
+    } else {
+        (Color32::TRANSPARENT, pal.sub_fg, Stroke::NONE)
+    };
+
+    if fill != Color32::TRANSPARENT || border != Stroke::NONE {
+        ui.painter()
+            .rect(rect, 7.0, fill, border, egui::StrokeKind::Inside);
+    }
+
+    let mut x = rect.left() + pad_x;
+    let cy = rect.center().y;
+    if let Some(ic) = icon {
+        let icon_rect = egui::Rect::from_center_size(Pos2::new(x + 7.5, cy), Vec2::splat(15.0));
+        paint_icon(ui.painter(), icon_rect, ic, fg);
+        x += 15.0 + 6.0;
+    }
+
+    ui.painter().text(
+        Pos2::new(x, cy),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_medium(12.5),
+        fg,
+    );
+    x += galley.size().x;
+
+    if with_chevron {
+        paint_chevron_down(ui.painter(), Pos2::new(x + 10.0, cy + 0.5), 8.5, fg);
+    }
+
+    resp
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_sub_bar_content(
     ui: &mut egui::Ui,
@@ -809,8 +1185,15 @@ fn draw_sub_bar_content(
 ) {
     match canvas.tool {
         ToolSelection::Pen(PenType::Highlighter) => {
-            inline_icon(ui, Icon::Highlighter, 16.0, pal.sub_fg);
-            ui.label(RichText::new("Marcador").strong().color(pal.sub_fg));
+            let _ = sub_bar_btn(
+                ui,
+                Some(Icon::Highlighter),
+                "Marcador",
+                true,
+                false,
+                false,
+                pal,
+            );
             ui.separator();
             let cal = settings.pen_cal(PenType::Highlighter);
             for (idx, w) in size_presets(PenType::Highlighter).iter().enumerate() {
@@ -859,17 +1242,16 @@ fn draw_sub_bar_content(
             }
         }
         ToolSelection::Pen(pen) => {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(format!("{} ▾", pen.short_label()))
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(pal.primary)
-                    .corner_radius(8.0),
-                )
-                .clicked()
+            if sub_bar_btn(
+                ui,
+                Some(Icon::for_pen(pen)),
+                pen.short_label(),
+                false,
+                true,
+                true,
+                pal,
+            )
+            .clicked()
             {
                 toggle_popover(&mut ui_state.popover, ActivePopover::PenCalibration);
             }
@@ -951,16 +1333,30 @@ fn draw_sub_bar_content(
         }
         ToolSelection::Eraser => {
             let mode = settings.eraser_mode();
-            if ui
-                .selectable_label(mode == EraserMode::Stroke, "Traço inteiro")
-                .clicked()
+            if sub_bar_btn(
+                ui,
+                Some(Icon::Eraser),
+                "Traço inteiro",
+                mode == EraserMode::Stroke,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
             {
                 settings.set_eraser_mode(EraserMode::Stroke);
                 *changed = true;
             }
-            if ui
-                .selectable_label(mode == EraserMode::Precision, "Precisão")
-                .clicked()
+            if sub_bar_btn(
+                ui,
+                None,
+                "Precisão",
+                mode == EraserMode::Precision,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
             {
                 settings.set_eraser_mode(EraserMode::Precision);
                 *changed = true;
@@ -1002,7 +1398,17 @@ fn draw_sub_bar_content(
                     canvas.tool = ToolSelection::Shape(k);
                 }
             }
-            if ui.button("Catálogo ▾").clicked() {
+            if sub_bar_btn(
+                ui,
+                Some(Icon::Shapes),
+                "Catálogo",
+                ui_state.popover == ActivePopover::Shapes,
+                true,
+                false,
+                pal,
+            )
+            .clicked()
+            {
                 toggle_popover(&mut ui_state.popover, ActivePopover::Shapes);
             }
             ui.separator();
@@ -1071,16 +1477,31 @@ fn draw_sub_bar_content(
             }
         }
         ToolSelection::Select { rectangular } => {
-            inline_icon(ui, Icon::Lasso, 15.0, pal.sub_fg);
-            if ui.selectable_label(!rectangular, "Laço livre").clicked() {
+            if sub_bar_btn(
+                ui,
+                Some(Icon::Lasso),
+                "Laço livre",
+                !rectangular,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
+            {
                 settings.rectangular_selection = false;
                 canvas.tool = ToolSelection::Select { rectangular: false };
                 *changed = true;
             }
-            inline_icon(ui, Icon::LassoRect, 15.0, pal.sub_fg);
-            if ui
-                .selectable_label(rectangular, "Seleção retangular")
-                .clicked()
+            if sub_bar_btn(
+                ui,
+                Some(Icon::LassoRect),
+                "Seleção retangular",
+                rectangular,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
             {
                 settings.rectangular_selection = true;
                 canvas.tool = ToolSelection::Select { rectangular: true };
@@ -1088,32 +1509,138 @@ fn draw_sub_bar_content(
             }
             if canvas.has_clipboard() {
                 ui.separator();
-                inline_icon(ui, Icon::Paste, 15.0, pal.sub_fg);
-                if ui.button("Colar na página").clicked() {
+                if sub_bar_btn(
+                    ui,
+                    Some(Icon::Paste),
+                    "Colar na página",
+                    false,
+                    false,
+                    false,
+                    pal,
+                )
+                .clicked()
+                {
                     canvas.paste_clipboard(now_s);
                 }
             }
         }
         ToolSelection::Image => {
-            inline_icon(ui, Icon::Image, 15.0, pal.sub_fg);
-            if ui.button("Escolher imagem").clicked() {
+            if sub_bar_btn(
+                ui,
+                Some(Icon::Image),
+                "Escolher imagem",
+                false,
+                false,
+                true,
+                pal,
+            )
+            .clicked()
+            {
                 pick_and_insert_image(canvas, now_s);
             }
-            if canvas.has_clipboard() && ui.button("Colar").clicked() {
+            if canvas.has_clipboard()
+                && sub_bar_btn(ui, Some(Icon::Paste), "Colar", false, false, false, pal).clicked()
+            {
                 canvas.paste_clipboard(now_s);
             }
         }
+        ToolSelection::Text => {
+            let _ = sub_bar_btn(ui, Some(Icon::Text), "Texto", true, false, false, pal);
+            ui.separator();
+            for (lbl, sz) in [
+                ("Pequeno", 22.0_f32),
+                ("Médio", 34.0_f32),
+                ("Grande", 50.0_f32),
+                ("Título", 68.0_f32),
+            ] {
+                let active = (canvas.text_font_size - sz).abs() < 4.0;
+                if sub_bar_btn(ui, None, lbl, active, false, false, pal).clicked() {
+                    canvas.text_font_size = sz;
+                    if let Some(ed) = canvas.editing_text.as_mut() {
+                        ed.font_size = sz;
+                    }
+                }
+            }
+            ui.separator();
+            for &c in settings.favorite_colors.iter().take(6) {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                let active = (canvas.text_color & 0x00FF_FFFF) == (c & 0x00FF_FFFF);
+                ui.painter().circle_filled(r.center(), 8.0, argb_opaque_egui(c));
+                if active {
+                    ui.painter()
+                        .circle_stroke(r.center(), 10.0, Stroke::new(2.0_f32, pal.primary));
+                }
+                if resp.clicked() {
+                    canvas.text_color = 0xFF00_0000 | (c & 0x00FF_FFFF);
+                    if let Some(ed) = canvas.editing_text.as_mut() {
+                        ed.color = canvas.text_color;
+                    }
+                }
+            }
+        }
+        ToolSelection::Hand { move_mode } => {
+            if sub_bar_btn(
+                ui,
+                Some(Icon::LassoRect),
+                "Mover",
+                move_mode,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
+            {
+                ui_state.hand_move_mode = true;
+                canvas.tool = ToolSelection::Hand { move_mode: true };
+            }
+            if sub_bar_btn(
+                ui,
+                Some(Icon::Hand),
+                "Mão",
+                !move_mode,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
+            {
+                ui_state.hand_move_mode = false;
+                canvas.clear_selection();
+                canvas.tool = ToolSelection::Hand { move_mode: false };
+            }
+            ui.separator();
+            let hint = if move_mode {
+                "Arraste linhas, formas, textos ou imagens"
+            } else {
+                "Arraste para navegar pela folha"
+            };
+            ui.label(RichText::new(hint).size(11.5).color(pal.sub_fg_dim));
+        }
         ToolSelection::Laser => {
-            if ui
-                .selectable_label(settings.laser_mode == LaserMode::Marker, "Marcador")
-                .clicked()
+            if sub_bar_btn(
+                ui,
+                Some(Icon::Laser),
+                "Marcador",
+                settings.laser_mode == LaserMode::Marker,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
             {
                 settings.laser_mode = LaserMode::Marker;
                 *changed = true;
             }
-            if ui
-                .selectable_label(settings.laser_mode == LaserMode::Glow, "Laser")
-                .clicked()
+            if sub_bar_btn(
+                ui,
+                None,
+                "Laser",
+                settings.laser_mode == LaserMode::Glow,
+                false,
+                false,
+                pal,
+            )
+            .clicked()
             {
                 settings.laser_mode = LaserMode::Glow;
                 *changed = true;
@@ -1535,9 +2062,6 @@ fn show_screen_options_popover(
             if ui.checkbox(&mut settings.paper_grain, "Textura do papel").changed() {
                 *changed = true;
             }
-            if ui.checkbox(&mut settings.keep_screen_on, "Manter tela acesa").changed() {
-                *changed = true;
-            }
         });
     if !open {
         ui_state.popover = ActivePopover::None;
@@ -1558,6 +2082,27 @@ fn show_customize_popover(
         .default_width(310.0)
         .anchor(egui::Align2::RIGHT_TOP, [-16.0, 96.0])
         .show(ctx, |ui| {
+            ui.label(RichText::new("Posição da barra de ferramentas").font(font_medium(12.5)));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for &pos in ToolbarPosition::ALL {
+                    if ui
+                        .selectable_label(settings.toolbar_position == pos, pos.label())
+                        .clicked()
+                    {
+                        settings.toolbar_position = pos;
+                        *changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Você também pode arrastar a barra pelos 6 pontinhos.")
+                    .size(11.0)
+                    .weak(),
+            );
+            ui.separator();
+
             let mut active = BarTool::ordered(&settings.bar_tools);
             let mut reorder_op: Option<(usize, isize)> = None;
             let mut toggle_tool: Option<BarTool> = None;

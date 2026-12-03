@@ -8,6 +8,7 @@ const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Sistema de ícones vetoriais portado 1:1 de `TracoIcons.kt` (grade 24×24,
 /// instrumentos de escrita no eixo diagonal exato de 45°).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Icon {
     Library,
     Undo,
@@ -22,6 +23,7 @@ pub enum Icon {
     Lasso,
     LassoRect,
     Shapes,
+    Text,
     Image,
     Laser,
     Hand,
@@ -626,6 +628,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 painter.circle_filled(pt(x, 12.0), 1.3 * sc, color);
             }
         }
+
+        Icon::Text => {
+            // Letra "T" vetorial limpa com serifas sutis de tipografia
+            painter.line_segment([pt(5.0, 5.5), pt(19.0, 5.5)], bold);
+            painter.line_segment([pt(5.0, 5.5), pt(5.0, 8.0)], line);
+            painter.line_segment([pt(19.0, 5.5), pt(19.0, 8.0)], line);
+            painter.line_segment([pt(12.0, 5.5), pt(12.0, 19.0)], bold);
+            painter.line_segment([pt(9.0, 19.0), pt(15.0, 19.0)], line);
+        }
     }
 }
 
@@ -646,8 +657,39 @@ pub fn icon_button(
     } else {
         fill
     };
-    ui.painter().rect_filled(rect, rounding, bg);
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, rounding, bg);
+    }
     let icon_rect = rect.shrink((size.x.min(size.y) * 0.16).max(3.5));
+    paint_icon(ui.painter(), icon_rect, icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+/// Botão de ícone desktop silencioso: transparente em repouso, hover sutil, destaque apenas quando ativo.
+pub fn flat_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tooltip: &str,
+    size: Vec2,
+    active: bool,
+    active_bg: Color32,
+    hover_bg: Color32,
+    fg_idle: Color32,
+    fg_active: Color32,
+    rounding: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (bg, fg) = if active {
+        (active_bg, fg_active)
+    } else if resp.hovered() {
+        (hover_bg, fg_active)
+    } else {
+        (Color32::TRANSPARENT, fg_idle)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, rounding, bg);
+    }
+    let icon_rect = rect.shrink((size.x.min(size.y) * 0.18).max(4.0));
     paint_icon(ui.painter(), icon_rect, icon, fg);
     resp.on_hover_text(tooltip)
 }
@@ -655,4 +697,34 @@ pub fn icon_button(
 pub fn inline_icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     paint_icon(ui.painter(), rect, icon, color);
+}
+
+/// Desenha uma seta vetorial para baixo (substitui o glifo Unicode `▾` ausente na fonte Satoshi).
+pub fn paint_chevron_down(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let hw = size * 0.42;
+    let hh = size * 0.24;
+    let pts = vec![
+        Pos2::new(center.x - hw, center.y - hh),
+        Pos2::new(center.x, center.y + hh),
+        Pos2::new(center.x + hw, center.y - hh),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
+}
+
+/// Desenha a alça pontilhada (grip estilo Photoshop) para arrastar a barra de ferramentas.
+pub fn paint_grip_dots(painter: &egui::Painter, rect: Rect, horizontal_bar: bool, color: Color32) {
+    let c = rect.center();
+    if horizontal_bar {
+        for dx in [-2.2_f32, 2.2] {
+            for dy in [-5.0_f32, 0.0, 5.0] {
+                painter.circle_filled(Pos2::new(c.x + dx, c.y + dy), 1.2, color);
+            }
+        }
+    } else {
+        for dx in [-5.0_f32, 0.0, 5.0] {
+            for dy in [-2.2_f32, 2.2] {
+                painter.circle_filled(Pos2::new(c.x + dx, c.y + dy), 1.2, color);
+            }
+        }
+    }
 }

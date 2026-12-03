@@ -61,9 +61,13 @@ pub struct StrokeBuilder {
     pub ps: Vec<f32>,
     pub ts: Vec<i32>,
     safe_scale: f32,
+    smoothing: f32,
     min_dist: f32,
     fx: OneEuroFilter,
     fy: OneEuroFilter,
+    ema_x: f32,
+    ema_y: f32,
+    ema_init: bool,
     start_time: i64,
     last_time: i64,
     smoothed_pressure: f32,
@@ -77,10 +81,11 @@ impl StrokeBuilder {
     pub fn new(style: StrokeStyle, smoothing: f32, created_at: i64, view_scale: f32) -> Self {
         let safe_scale = view_scale.clamp(0.2, 16.0);
         let s = smoothing.clamp(0.0, 1.0);
-        // Calibração responsiva para PC (mouse / mesa digitalizadora): suaviza tremor sem atraso elástico
-        let min_cutoff = 45.0 + (12.0 - 45.0) * s;
-        let beta = 0.08 * safe_scale;
-        let min_dist = (0.35 / safe_scale).clamp(0.05, 0.35);
+        // One-Euro com cutoff calibrado para unidades de documento (página A4 = 2100u):
+        // s=0 -> praticamente bruto; s=1 -> estabilização suave de caligrafia sem atraso travado.
+        let min_cutoff = 30.0 - 27.5 * s; // 30 Hz -> 2.5 Hz
+        let beta = (0.008 * (1.0 - 0.85 * s)).max(0.0005);
+        let min_dist = ((0.35 + 1.8 * s) / safe_scale).clamp(0.05, 4.0);
         Self {
             style,
             created_at,
@@ -89,9 +94,13 @@ impl StrokeBuilder {
             ps: Vec::with_capacity(256),
             ts: Vec::with_capacity(256),
             safe_scale,
+            smoothing: s,
             min_dist,
             fx: OneEuroFilter::new(min_cutoff, beta, 1.0),
             fy: OneEuroFilter::new(min_cutoff, beta, 1.0),
+            ema_x: 0.0,
+            ema_y: 0.0,
+            ema_init: false,
             start_time: -1,
             last_time: -1,
             smoothed_pressure: -1.0,
@@ -129,8 +138,24 @@ impl StrokeBuilder {
         self.last_raw_p = p;
         self.has_raw = true;
 
-        let fx = self.fx.filter(x, dt);
-        let fy = self.fy.filter(y, dt);
+        let (fx, fy) = if self.smoothing <= 0.01 {
+            (x, y)
+        } else {
+            let ox = self.fx.filter(x, dt);
+            let oy = self.fy.filter(y, dt);
+            // Estabilização exponencial independente de FPS (tau até 65ms em s=1.0)
+            let tau = 0.002 + 0.063 * self.smoothing * self.smoothing;
+            let alpha = 1.0 - (-dt / tau).exp();
+            if !self.ema_init {
+                self.ema_x = ox;
+                self.ema_y = oy;
+                self.ema_init = true;
+            } else {
+                self.ema_x += alpha * (ox - self.ema_x);
+                self.ema_y += alpha * (oy - self.ema_y);
+            }
+            (self.ema_x, self.ema_y)
+        };
 
         if self.smoothed_pressure < 0.0 {
             self.smoothed_pressure = p;
@@ -197,6 +222,33 @@ impl StrokeBuilder {
 
         if self.xs.is_empty() {
             return None;
+        }
+
+        // Passo leve de suavização Laplaciana ponderada preservando início e fim (O(n), zero jitter)
+        if self.smoothing >= 0.15 && self.xs.len() >= 4 {
+            let passes = if self.smoothing >= 0.75 {
+                3
+            } else if self.smoothing >= 0.45 {
+                2
+            } else {
+                1
+            };
+            let w = (0.18 + 0.28 * self.smoothing).min(0.46);
+            let n = self.xs.len();
+            for _ in 0..passes {
+                let mut prev_x = self.xs[0];
+                let mut prev_y = self.ys[0];
+                for i in 1..(n - 1) {
+                    let cur_x = self.xs[i];
+                    let cur_y = self.ys[i];
+                    let avg_x = 0.5 * (prev_x + self.xs[i + 1]);
+                    let avg_y = 0.5 * (prev_y + self.ys[i + 1]);
+                    self.xs[i] = cur_x + w * (avg_x - cur_x);
+                    self.ys[i] = cur_y + w * (avg_y - cur_y);
+                    prev_x = cur_x;
+                    prev_y = cur_y;
+                }
+            }
         }
 
         Some(Stroke::new(

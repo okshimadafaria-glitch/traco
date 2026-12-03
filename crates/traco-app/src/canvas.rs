@@ -15,7 +15,9 @@ use traco_core::doc_state::{gid, DocHistory, DocPage, DocState, PageEdit};
 use traco_core::eraser::{EraseSession, Eraser};
 use traco_core::geometry::{CurveSampler, SampleBuffer};
 use traco_core::library::{now_ms, Notebook};
-use traco_core::model::{PageImage, PenType, RectBox, RenderMode, Stroke, StrokeStyle, StrokeWidth};
+use traco_core::model::{
+    PageImage, PageText, PenType, RectBox, RenderMode, Stroke, StrokeStyle, StrokeWidth,
+};
 use traco_core::page_model::Edit;
 use traco_core::settings::{AppSettings, LaserMode, PenButtonAction};
 use traco_core::shapes::{ShapeFactory, ShapeKind, ShapeRecognizer};
@@ -35,7 +37,22 @@ pub enum ToolSelection {
     Laser,
     Shape(ShapeKind),
     Select { rectangular: bool },
+    Text,
     Image,
+    Hand { move_mode: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct EditingText {
+    pub page: usize,
+    pub existing_id: Option<i64>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub font_size: f32,
+    pub color: u32,
+    pub buffer: String,
+    pub just_opened: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +167,7 @@ pub struct CanvasController {
     sel_page: usize,
     sel_strokes: Vec<Stroke>,
     sel_image: Option<PageImage>,
+    sel_texts: Vec<PageText>,
     sel_orig_box: Option<RectBox>,
     sel_dx: f32,
     sel_dy: f32,
@@ -159,6 +177,11 @@ pub struct CanvasController {
     sel_handle: HandleKind,
     sel_drag_start_doc: (f32, f32),
     sel_rot_start_ang: f32,
+
+    // Ferramenta de Texto
+    pub text_font_size: f32,
+    pub text_color: u32,
+    pub editing_text: Option<EditingText>,
 
     // Cache de fundo estático HiDPI (papel + PDF + imagens + tinta consolidada)
     frame_pixmap: Option<Pixmap>,
@@ -218,6 +241,7 @@ impl CanvasController {
             sel_page: 0,
             sel_strokes: Vec::new(),
             sel_image: None,
+            sel_texts: Vec::new(),
             sel_orig_box: None,
             sel_dx: 0.0,
             sel_dy: 0.0,
@@ -227,6 +251,9 @@ impl CanvasController {
             sel_handle: HandleKind::None,
             sel_drag_start_doc: (0.0, 0.0),
             sel_rot_start_ang: 0.0,
+            text_font_size: 34.0,
+            text_color: 0xFF1F2329,
+            editing_text: None,
             frame_pixmap: None,
             frame_texture: None,
             frame_dpi: 1.0,
@@ -263,7 +290,8 @@ impl CanvasController {
             let mut dp = DocPage::new(i, meta.id.clone(), meta.spec());
             let store = PageStore::new(&dir, &meta.id, self.io.clone());
             if let Ok(content) = store.load_content() {
-                dp.model.load_all(content.strokes, content.images);
+                dp.model
+                    .load_all_with_texts(content.strokes, content.images, content.texts);
                 dp.publish();
                 dp.loaded = true;
             }
@@ -296,6 +324,7 @@ impl CanvasController {
     }
 
     pub fn close_document(&mut self) {
+        self.editing_text = None;
         self.save_now();
         self.pending_gpu_strokes.clear();
         self.bake_pending_at_s = None;
@@ -313,7 +342,11 @@ impl CanvasController {
             for p in &mut doc.pages {
                 if p.dirty {
                     if let Some(store) = &p.store {
-                        store.save_snapshot(p.snapshot.clone(), p.images.clone());
+                        store.save_snapshot_with_texts(
+                            p.snapshot.clone(),
+                            p.images.clone(),
+                            p.texts.clone(),
+                        );
                     }
                     p.dirty = false;
                 }
@@ -326,7 +359,7 @@ impl CanvasController {
     }
 
     pub fn has_selection(&self) -> bool {
-        !self.sel_strokes.is_empty() || self.sel_image.is_some()
+        !self.sel_strokes.is_empty() || self.sel_image.is_some() || !self.sel_texts.is_empty()
     }
 
     pub fn has_clipboard(&self) -> bool {
@@ -373,6 +406,7 @@ impl CanvasController {
         let had = self.has_selection();
         self.sel_strokes.clear();
         self.sel_image = None;
+        self.sel_texts.clear();
         self.sel_orig_box = None;
         self.sel_dx = 0.0;
         self.sel_dy = 0.0;
@@ -391,8 +425,12 @@ impl CanvasController {
             center_x: (sb.left + sb.right) * 0.5,
             top_y: sb.top,
             bottom_y: sb.bottom,
-            is_image: self.sel_image.is_some() && self.sel_strokes.is_empty(),
-            single_stroke: self.sel_strokes.len() == 1 && self.sel_image.is_none(),
+            is_image: self.sel_image.is_some()
+                && self.sel_strokes.is_empty()
+                && self.sel_texts.is_empty(),
+            single_stroke: self.sel_strokes.len() == 1
+                && self.sel_image.is_none()
+                && self.sel_texts.is_empty(),
         })
     }
 
@@ -443,10 +481,11 @@ impl CanvasController {
             if let Some(page) = doc.pages.get_mut(p) {
                 let strokes = page.model.all();
                 let imgs = page.model.all_images();
-                if strokes.is_empty() && imgs.is_empty() {
+                let txts = page.model.all_texts();
+                if strokes.is_empty() && imgs.is_empty() && txts.is_empty() {
                     return;
                 }
-                let e = Edit::with_images(strokes, vec![], imgs, vec![]);
+                let e = Edit::with_all(strokes, vec![], imgs, vec![], txts, vec![]);
                 page.model.apply(&e);
                 page.publish();
                 page.dirty = true;
@@ -552,10 +591,12 @@ impl CanvasController {
             return;
         }
         let p = self.sel_page;
-        let edit = Edit::with_images(
+        let edit = Edit::with_all(
             self.sel_strokes.clone(),
             vec![],
             self.sel_image.clone().into_iter().collect(),
+            vec![],
+            self.sel_texts.clone(),
             vec![],
         );
         self.clear_selection();
@@ -697,28 +738,47 @@ impl CanvasController {
     }
 
     pub fn recolor_selection(&mut self, rgb_argb: u32, now_s: f64) {
-        if self.sel_strokes.is_empty() {
+        if self.sel_strokes.is_empty() && self.sel_texts.is_empty() {
             return;
         }
         let p = self.sel_page;
-        let old = self.sel_strokes.clone();
-        let new_strokes: Vec<Stroke> = if let Some(doc) = self.doc.as_mut() {
-            let page = &mut doc.pages[p];
-            old.iter()
-                .map(|s| {
-                    let alpha = s.style.color & 0xFF00_0000;
-                    let col = alpha | (rgb_argb & 0x00FF_FFFF);
-                    let id = page.model.new_id();
-                    s.transformed(id, Some(s.z), 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, Some(col))
-                })
-                .collect()
-        } else {
-            return;
-        };
-        let edit = Edit::new(old, new_strokes.clone());
+        let old_s = self.sel_strokes.clone();
+        let old_t = self.sel_texts.clone();
+        let (new_strokes, new_texts): (Vec<Stroke>, Vec<PageText>) =
+            if let Some(doc) = self.doc.as_mut() {
+                let page = &mut doc.pages[p];
+                let ns = old_s
+                    .iter()
+                    .map(|s| {
+                        let alpha = s.style.color & 0xFF00_0000;
+                        let col = alpha | (rgb_argb & 0x00FF_FFFF);
+                        let id = page.model.new_id();
+                        s.transformed(id, Some(s.z), 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, Some(col))
+                    })
+                    .collect();
+                let nt = old_t
+                    .iter()
+                    .map(|t| {
+                        let mut c = t.clone();
+                        c.color = 0xFF00_0000 | (rgb_argb & 0x00FF_FFFF);
+                        c
+                    })
+                    .collect();
+                (ns, nt)
+            } else {
+                return;
+            };
+        let edit = Edit::with_all(
+            old_s,
+            new_strokes.clone(),
+            vec![],
+            vec![],
+            old_t,
+            new_texts.clone(),
+        );
         self.history.push(vec![PageEdit::new(p, edit.clone())]);
         self.apply_page_edits(vec![PageEdit::new(p, edit)], now_s);
-        self.select_strokes(p, new_strokes);
+        self.select_items(p, new_strokes, None, new_texts);
     }
 
     pub fn bring_selection_to_front(&mut self, now_s: f64) {
@@ -813,31 +873,54 @@ impl CanvasController {
     }
 
     fn select_strokes(&mut self, page: usize, strokes: Vec<Stroke>) {
-        if strokes.is_empty() {
-            self.clear_selection();
-            return;
-        }
-        let mut b = strokes[0].bounds;
-        for s in &strokes[1..] {
-            b = b.union(s.bounds);
-        }
-        self.sel_page = page;
-        self.sel_strokes = strokes;
-        self.sel_image = None;
-        self.sel_orig_box = Some(b);
-        self.sel_dx = 0.0;
-        self.sel_dy = 0.0;
-        self.sel_sx = 1.0;
-        self.sel_sy = 1.0;
-        self.sel_rot_deg = 0.0;
-        self.bg_dirty = true;
+        self.select_items(page, strokes, None, Vec::new());
     }
 
     fn select_image(&mut self, page: usize, img: PageImage) {
+        self.select_items(page, Vec::new(), Some(img), Vec::new());
+    }
+
+    fn select_texts(&mut self, page: usize, texts: Vec<PageText>) {
+        self.select_items(page, Vec::new(), None, texts);
+    }
+
+    fn select_items(
+        &mut self,
+        page: usize,
+        strokes: Vec<Stroke>,
+        image: Option<PageImage>,
+        texts: Vec<PageText>,
+    ) {
+        let mut acc: Option<RectBox> = None;
+        for s in &strokes {
+            acc = Some(match acc {
+                Some(b) => b.union(s.bounds),
+                None => s.bounds,
+            });
+        }
+        if let Some(img) = &image {
+            let ib = img.bounds();
+            acc = Some(match acc {
+                Some(b) => b.union(ib),
+                None => ib,
+            });
+        }
+        for t in &texts {
+            let tb = t.bounds();
+            acc = Some(match acc {
+                Some(b) => b.union(tb),
+                None => tb,
+            });
+        }
+        let Some(b) = acc else {
+            self.clear_selection();
+            return;
+        };
         self.sel_page = page;
-        self.sel_strokes.clear();
-        self.sel_orig_box = Some(img.bounds());
-        self.sel_image = Some(img);
+        self.sel_strokes = strokes;
+        self.sel_image = image;
+        self.sel_texts = texts;
+        self.sel_orig_box = Some(b);
         self.sel_dx = 0.0;
         self.sel_dy = 0.0;
         self.sel_sx = 1.0;
@@ -917,10 +1000,23 @@ impl CanvasController {
         let p = self.sel_page;
         let old_s = self.sel_strokes.clone();
         let old_i = self.sel_image.clone();
+        let old_t = self.sel_texts.clone();
         let preview_s = self.preview_transformed_strokes();
         let preview_i = self.preview_transformed_image();
+        let preview_t: Vec<PageText> = old_t
+            .iter()
+            .map(|t| {
+                let mut c = t.translate(self.sel_dx, self.sel_dy);
+                let scale_avg = (self.sel_sx.abs() + self.sel_sy.abs()) * 0.5;
+                if (scale_avg - 1.0).abs() > 0.01 {
+                    c.font_size = (c.font_size * scale_avg).clamp(12.0, 180.0);
+                    c.width = (c.width * self.sel_sx.abs()).max(80.0);
+                }
+                c
+            })
+            .collect();
 
-        let (new_s, new_i) = if let Some(doc) = self.doc.as_mut() {
+        let (new_s, new_i, new_t) = if let Some(doc) = self.doc.as_mut() {
             let page = &mut doc.pages[p];
             let ns: Vec<Stroke> = preview_s
                 .into_iter()
@@ -929,23 +1025,150 @@ impl CanvasController {
                     s
                 })
                 .collect();
-            (ns, preview_i)
+            (ns, preview_i, preview_t)
         } else {
             return;
         };
 
-        let edit = Edit::with_images(
+        let edit = Edit::with_all(
             old_s,
             new_s.clone(),
             old_i.into_iter().collect(),
             new_i.clone().into_iter().collect(),
+            old_t,
+            new_t.clone(),
         );
         self.history.push(vec![PageEdit::new(p, edit.clone())]);
         self.apply_page_edits(vec![PageEdit::new(p, edit)], now_s);
-        if let Some(img) = new_i {
-            self.select_image(p, img);
+        self.select_items(p, new_s, new_i, new_t);
+    }
+
+    pub fn commit_editing_text(&mut self, now_s: f64) {
+        let Some(ed) = self.editing_text.take() else {
+            return;
+        };
+        let trimmed = ed.buffer.trim_end().to_string();
+        let p = ed.page;
+        let edit = if let Some(doc) = self.doc.as_mut() {
+            let Some(page) = doc.pages.get_mut(p) else {
+                return;
+            };
+            let existing = ed
+                .existing_id
+                .and_then(|id| page.model.all_texts().into_iter().find(|t| t.id == id));
+            if trimmed.is_empty() {
+                if let Some(old) = existing {
+                    Some(Edit::with_texts(vec![old], vec![]))
+                } else {
+                    None
+                }
+            } else {
+                let (id, z, created_at) = if let Some(ref old) = existing {
+                    (old.id, old.z, old.created_at)
+                } else {
+                    (page.model.new_id(), page.model.new_z(), now_ms())
+                };
+                let new_txt = PageText {
+                    id,
+                    z,
+                    text: trimmed,
+                    x: ed.x,
+                    y: ed.y,
+                    width: ed.width,
+                    font_size: ed.font_size,
+                    color: ed.color,
+                    created_at,
+                };
+                let removed = existing.into_iter().collect();
+                Some(Edit::with_texts(removed, vec![new_txt]))
+            }
         } else {
-            self.select_strokes(p, new_s);
+            None
+        };
+        if let Some(e) = edit {
+            self.history.push(vec![PageEdit::new(p, e.clone())]);
+            self.apply_page_edits(vec![PageEdit::new(p, e)], now_s);
+        }
+    }
+
+    fn begin_text_at(&mut self, local: Pos2, now_s: f64) {
+        self.commit_editing_text(now_s);
+        self.clear_selection();
+        let (dx, dy) = self.viewport.to_doc(local.x, local.y);
+        let Some(doc) = &self.doc else { return };
+        let Some(p) = doc.layout.page_at(dx, dy) else {
+            return;
+        };
+        let pr = doc.layout.rects[p];
+        let px = dx - pr.left;
+        let py = dy - pr.top;
+        let hit_margin = 14.0 / self.viewport.scale.max(0.1);
+        if let Some(existing) = doc.pages[p].model.top_text_at(px, py, hit_margin) {
+            self.text_font_size = existing.font_size;
+            self.text_color = existing.color;
+            self.editing_text = Some(EditingText {
+                page: p,
+                existing_id: Some(existing.id),
+                x: existing.x,
+                y: existing.y,
+                width: existing.width,
+                font_size: existing.font_size,
+                color: existing.color,
+                buffer: existing.text,
+                just_opened: true,
+            });
+        } else {
+            self.editing_text = Some(EditingText {
+                page: p,
+                existing_id: None,
+                x: px,
+                y: py,
+                width: 480.0,
+                font_size: self.text_font_size,
+                color: self.text_color,
+                buffer: String::new(),
+                just_opened: true,
+            });
+        }
+    }
+
+    fn begin_hand_move(&mut self, local: Pos2) {
+        let (dx, dy) = self.viewport.to_doc(local.x, local.y);
+        let hit = if let Some(doc) = &self.doc {
+            if let Some(p) = doc.layout.page_at(dx, dy) {
+                let pr = doc.layout.rects[p];
+                let px = dx - pr.left;
+                let py = dy - pr.top;
+                let margin = 18.0 / self.viewport.scale.max(0.1);
+                if let Some(txt) = doc.pages[p].model.top_text_at(px, py, margin) {
+                    Some((p, Vec::new(), None, vec![txt]))
+                } else if let Some(img) = doc.pages[p].model.top_image_at(px, py, margin) {
+                    Some((p, Vec::new(), Some(img), Vec::new()))
+                } else {
+                    let r = 24.0 / self.viewport.scale.max(0.1);
+                    let hits = doc.pages[p]
+                        .model
+                        .query(RectBox::of_segment(px, py, px, py, r));
+                    hits.into_iter()
+                        .rev()
+                        .find(|s| Eraser::hits(s, px, py, px, py, r))
+                        .map(|s| (p, vec![s], None, Vec::new()))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((p, strokes, img, texts)) = hit {
+            self.select_items(p, strokes, img, texts);
+            self.mode = InteractionMode::SelectionTransform;
+            self.sel_handle = HandleKind::Move;
+            self.sel_drag_start_doc = (dx, dy);
+        } else {
+            // Arraste no vazio em modo Mover faz seleção retangular
+            self.begin_lasso(local);
         }
     }
 
@@ -1132,9 +1355,12 @@ impl CanvasController {
         // 1) Atualiza e desenha textura estática GPU SOMENTE se bg_dirty == true
         self.render_static_background_to_egui(ui, rect);
 
-        // 2) Desenha camada ao vivo (traço ativo, formas, laço, gizmo, borracha, laser)
+        // 2) Desenha camada ao vivo (traço ativo, formas, textos, laço, gizmo, borracha, laser)
         //    DIRETAMENTE NA GPU via egui::Painter / Mesh — ZERO latência, 60–240 Hz!
         self.draw_live_gpu_overlay(ui, rect, settings, now_s);
+
+        // 3) Editor inline de texto sobre o canvas quando ativo
+        self.draw_inline_text_editor(ui.ctx(), rect, now_s);
 
         rect
     }
@@ -1285,13 +1511,39 @@ impl CanvasController {
             let erase_held = secondary_down && settings.pen_button == PenButtonAction::EraseWhileHeld;
 
             if erase_held || matches!(self.tool, ToolSelection::Eraser) {
+                self.commit_editing_text(now_s);
                 self.begin_erase(local, settings);
             } else {
                 match self.tool {
-                    ToolSelection::Pen(pen) => self.begin_stroke(local, pen, settings, now_s),
-                    ToolSelection::Laser => self.begin_laser(local, settings),
-                    ToolSelection::Shape(_) => self.begin_shape_drag(local),
-                    ToolSelection::Select { .. } => self.begin_lasso(local),
+                    ToolSelection::Pen(pen) => {
+                        self.commit_editing_text(now_s);
+                        self.begin_stroke(local, pen, settings, now_s);
+                    }
+                    ToolSelection::Laser => {
+                        self.commit_editing_text(now_s);
+                        self.begin_laser(local, settings);
+                    }
+                    ToolSelection::Shape(_) => {
+                        self.commit_editing_text(now_s);
+                        self.begin_shape_drag(local);
+                    }
+                    ToolSelection::Select { .. } => {
+                        self.commit_editing_text(now_s);
+                        self.begin_lasso(local);
+                    }
+                    ToolSelection::Text => {
+                        self.begin_text_at(local, now_s);
+                        return;
+                    }
+                    ToolSelection::Hand { move_mode: false } => {
+                        self.commit_editing_text(now_s);
+                        self.mode = InteractionMode::Pan;
+                        return;
+                    }
+                    ToolSelection::Hand { move_mode: true } => {
+                        self.commit_editing_text(now_s);
+                        self.begin_hand_move(local);
+                    }
                     ToolSelection::Eraser | ToolSelection::Image => {}
                 }
             }
@@ -1789,7 +2041,10 @@ impl CanvasController {
         if xs.is_empty() {
             return;
         }
-        let rectangular = matches!(self.tool, ToolSelection::Select { rectangular: true });
+        let rectangular = matches!(
+            self.tool,
+            ToolSelection::Select { rectangular: true } | ToolSelection::Hand { move_mode: true }
+        );
         let Some(doc) = &self.doc else { return };
 
         let mut s_min_x = f32::INFINITY;
@@ -1804,13 +2059,20 @@ impl CanvasController {
         }
         let screen_span = (s_max_x - s_min_x).hypot(s_max_y - s_min_y);
 
-        // Toque simples (< 8px de arraste) → seleciona imagem ou traço sob o cursor
+        // Toque simples (< 8px de arraste) → seleciona texto, imagem ou traço sob o cursor
         if screen_span < 8.0 {
             let (dx, dy) = self.viewport.to_doc(xs[0], ys[0]);
             if let Some(p) = doc.layout.page_at(dx, dy) {
                 let pr = doc.layout.rects[p];
                 let px = dx - pr.left;
                 let py = dy - pr.top;
+                if let Some(txt) = doc.pages[p]
+                    .model
+                    .top_text_at(px, py, 14.0 / self.viewport.scale.max(0.1))
+                {
+                    self.select_texts(p, vec![txt]);
+                    return;
+                }
                 if let Some(img) = doc.pages[p]
                     .model
                     .top_image_at(px, py, 14.0 / self.viewport.scale)
@@ -1891,8 +2153,15 @@ impl CanvasController {
             }
         }
 
-        if !picked.is_empty() {
-            self.select_strokes(p, picked);
+        let picked_texts: Vec<PageText> = doc.pages[p]
+            .model
+            .all_texts()
+            .into_iter()
+            .filter(|t| t.bounds().intersects(qbox))
+            .collect();
+
+        if !picked.is_empty() || !picked_texts.is_empty() {
+            self.select_items(p, picked, None, picked_texts);
             return;
         }
         for img in doc.pages[p].model.all_images().into_iter().rev() {
@@ -1982,6 +2251,78 @@ impl CanvasController {
         }
     }
 
+    /// Editor de texto inline flutuante posicionado exatamente sobre o ponto da folha.
+    fn draw_inline_text_editor(&mut self, ctx: &egui::Context, rect: Rect, now_s: f64) {
+        let Some(ed) = self.editing_text.as_mut() else {
+            return;
+        };
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let Some(pr) = doc.layout.rects.get(ed.page) else {
+            return;
+        };
+        let scale = self.viewport.scale;
+        let sx = rect.left() + self.viewport.tx + (pr.left + ed.x) * scale;
+        let sy = rect.top() + self.viewport.ty + (pr.top + ed.y) * scale;
+        let font_px = (ed.font_size * scale).clamp(11.0, 140.0);
+        let box_w = (ed.width * scale).clamp(180.0, 560.0);
+        let text_col = argb_opaque_egui(ed.color);
+
+        let mut should_commit = false;
+        let mut should_cancel = false;
+
+        egui::Area::new(egui::Id::new("inline_text_editor"))
+            .fixed_pos(Pos2::new(sx - 6.0, sy - 4.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+                    .stroke(EguiStroke::new(1.25_f32, Color32::from_rgb(0x5B, 0x7C, 0xFF)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut ed.buffer)
+                                .frame(false)
+                                .font(egui::FontId::proportional(font_px))
+                                .text_color(text_col)
+                                .desired_width(box_w)
+                                .desired_rows(1)
+                                .hint_text("Digite seu texto…"),
+                        );
+                        if ed.just_opened {
+                            resp.request_focus();
+                            ed.just_opened = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            should_commit = true;
+                        }
+                        if ui.input(|i| {
+                            (i.modifiers.ctrl || i.modifiers.command)
+                                && i.key_pressed(egui::Key::Enter)
+                        }) {
+                            should_commit = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Aplicar (Esc)").clicked() {
+                                should_commit = true;
+                            }
+                            if ui.small_button("Cancelar").clicked() {
+                                should_cancel = true;
+                            }
+                        });
+                    });
+            });
+
+        if should_cancel {
+            self.editing_text = None;
+        } else if should_commit {
+            self.commit_editing_text(now_s);
+        }
+    }
+
     /// Camada vetorial ao vivo 100% GPU (`egui::Painter` / `Mesh` via `wgpu`),
     /// com latência sub-milissegundo e Catmull-Rom centrípeto.
     fn draw_live_gpu_overlay(
@@ -2000,6 +2341,63 @@ impl CanvasController {
             let pr = doc.layout.rects.get(p)?;
             Some((ox + pr.left * scale, oy + pr.top * scale))
         };
+
+        // 0a) Textos persistidos da página (vetoriais na GPU)
+        if let Some(doc) = &self.doc {
+            let editing_id = self.editing_text.as_ref().and_then(|e| e.existing_id);
+            let editing_page = self.editing_text.as_ref().map(|e| e.page);
+            for (p_idx, page) in doc.pages.iter().enumerate() {
+                if page.texts.is_empty() {
+                    continue;
+                }
+                let Some((px0, py0)) = page_offset(doc, p_idx) else {
+                    continue;
+                };
+                for txt in &page.texts {
+                    if editing_page == Some(p_idx) && editing_id == Some(txt.id) {
+                        continue;
+                    }
+                    if self.has_selection()
+                        && self.sel_page == p_idx
+                        && self.sel_texts.iter().any(|st| st.id == txt.id)
+                    {
+                        continue;
+                    }
+                    let pos = Pos2::new(px0 + txt.x * scale, py0 + txt.y * scale);
+                    let font_px = (txt.font_size * scale).clamp(8.0, 200.0);
+                    painter.text(
+                        pos,
+                        egui::Align2::LEFT_TOP,
+                        &txt.text,
+                        egui::FontId::proportional(font_px),
+                        argb_opaque_egui(txt.color),
+                    );
+                }
+            }
+        }
+
+        // Preview de textos selecionados durante arraste/transformação
+        if !self.sel_texts.is_empty() {
+            if let Some(doc) = &self.doc {
+                if let Some((px0, py0)) = page_offset(doc, self.sel_page) {
+                    let scale_avg = (self.sel_sx.abs() + self.sel_sy.abs()) * 0.5;
+                    for txt in &self.sel_texts {
+                        let pos = Pos2::new(
+                            px0 + (txt.x + self.sel_dx) * scale,
+                            py0 + (txt.y + self.sel_dy) * scale,
+                        );
+                        let font_px = (txt.font_size * scale_avg * scale).clamp(8.0, 200.0);
+                        painter.text(
+                            pos,
+                            egui::Align2::LEFT_TOP,
+                            &txt.text,
+                            egui::FontId::proportional(font_px),
+                            argb_opaque_egui(txt.color),
+                        );
+                    }
+                }
+            }
+        }
 
         // 0) Traços recém-terminados aguardando bake em lote (mantém escrita contínua a 120+ Hz)
         if !self.pending_gpu_strokes.is_empty() {
